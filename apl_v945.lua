@@ -1,6 +1,6 @@
 -- ==========================================================================
 -- ANIME PIXEL LEGENDS - RAID-ONLY KAITUN (v9.4.5: CONSOLIDATED + OVERLAY)
--- PlayerGui-first KaitunOverlay • Explicit diagnostics • Webhook/Gear/Raid
+-- PlayerGui-first KaitunOverlay • Compact drag/minimize • Gear + Raid hooks
 -- ==========================================================================
 
 getgenv().KaitunConfig = getgenv().KaitunConfig or {
@@ -96,6 +96,7 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 local VirtualInputManager = pcall(function() return game:GetService("VirtualInputManager") end) and game:GetService("VirtualInputManager") or nil
 local LocalPlayer = Players.LocalPlayer
 
@@ -358,6 +359,23 @@ local function bindLockedGemLabel()
     return true
 end
 
+local function scanGearRemotes()
+    local found = {}
+    for _, inst in ipairs(RemotesRoot:GetDescendants()) do
+        if inst:IsA("RemoteFunction") or inst:IsA("RemoteEvent") then
+            local lower = string.lower(inst.Name)
+            if string.find(lower, "gear", 1, true)
+                or string.find(lower, "equip", 1, true)
+                or string.find(lower, "upgrade", 1, true)
+                or string.find(lower, "salvage", 1, true)
+            then
+                table.insert(found, inst)
+            end
+        end
+    end
+    return found
+end
+
 local Hooks
 local function callHook(name, ...)
     local fn = Hooks and Hooks[name]
@@ -401,6 +419,51 @@ Hooks = {
         if lbl and lbl:IsA("TextLabel") and string.find(string.upper(lbl.Text), "OFF", 1, true) then
             fireGuiClick(lbl)
         end
+    end,
+    MaintainGear = function()
+        local gCfg = Config.Gear
+        if not gCfg then return end
+        if not (gCfg.AutoEquipBestGear or gCfg.AutoUpgradeGearToPlus5) then return end
+
+        local remotes = scanGearRemotes()
+        if #remotes == 0 then
+            State.LastGearStatus = "No gear remotes"
+            return
+        end
+
+        local maxLv = tonumber(gCfg.MaxGearUpgradeLevel) or 5
+        local actions = 0
+
+        for _, rem in ipairs(remotes) do
+            local lower = string.lower(rem.Name)
+            if gCfg.AutoEquipBestGear and (string.find(lower, "equip", 1, true) or string.find(lower, "best", 1, true)) then
+                local ok = false
+                if rem:IsA("RemoteFunction") then
+                    ok = pcall(rem.InvokeServer, rem, "EquipBest") or pcall(rem.InvokeServer, rem)
+                elseif rem:IsA("RemoteEvent") then
+                    ok = pcall(rem.FireServer, rem, "EquipBest") or pcall(rem.FireServer, rem)
+                end
+                if ok then
+                    State.GearEquips = (State.GearEquips or 0) + 1
+                    actions += 1
+                end
+            end
+
+            if gCfg.AutoUpgradeGearToPlus5 and (string.find(lower, "upgrade", 1, true) or string.find(lower, "gear", 1, true)) then
+                local ok = false
+                if rem:IsA("RemoteFunction") then
+                    ok = pcall(rem.InvokeServer, rem, "UpgradeMax", maxLv) or pcall(rem.InvokeServer, rem, maxLv)
+                elseif rem:IsA("RemoteEvent") then
+                    ok = pcall(rem.FireServer, rem, "UpgradeMax", maxLv) or pcall(rem.FireServer, rem, maxLv)
+                end
+                if ok then
+                    State.GearUpgrades = (State.GearUpgrades or 0) + 1
+                    actions += 1
+                end
+            end
+        end
+
+        State.LastGearStatus = actions > 0 and string.format("OK (%d)", actions) or "Probe miss"
     end,
     StartRaid = function(bossId, diff)
         State.ActiveRaidBoss = bossId
@@ -493,9 +556,50 @@ Hooks = {
 }
 
 -- ==========================================================================
--- KAITUN OVERLAY UI (Consolidated + Responsive Bottom Bar + 3D Lock Guard)
+-- KAITUN OVERLAY UI (Compact + Draggable + Minimizable + 3D Lock Guard)
 -- ==========================================================================
 local OverlayApi = { Refresh = function() end, Destroy = function() end }
+
+local function attachDrag(handle, target, onTap)
+    local dragging = false
+    local dragStart = Vector2.zero
+    local startPos = UDim2.new()
+    local moved = false
+
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            moved = false
+            dragStart = Vector2.new(input.Position.X, input.Position.Y)
+            startPos = target.Position
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if not dragging then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+            if delta.Magnitude > 6 then
+                moved = true
+            end
+            target.Position = UDim2.new(
+                startPos.X.Scale,
+                startPos.X.Offset + delta.X,
+                startPos.Y.Scale,
+                startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            if dragging and not moved and type(onTap) == "function" then
+                onTap()
+            end
+            dragging = false
+        end
+    end)
+end
 
 local function mountKaitunOverlay()
     local parent = resolveUiParent()
@@ -507,21 +611,6 @@ local function mountKaitunOverlay()
         if gethui then
             local ok, h = pcall(gethui)
             if ok and h and h:FindFirstChild(name) then pcall(function() h[name]:Destroy() end) end
-        end
-    end
-
-    -- Clear any stray full-screen veil frames that could cause the washed-out fog
-    for _, container in ipairs({ LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui"), resolveUiParent() }) do
-        if container then
-            for _, gui in ipairs(container:GetChildren()) do
-                if gui:IsA("ScreenGui") and gui.Name ~= "KaitunOverlay" then
-                    for _, child in ipairs(gui:GetDescendants()) do
-                        if child:IsA("Frame") and child.Size == UDim2.new(1, 0, 1, 0) and child.BackgroundTransparency < 0.95 then
-                            pcall(function() child.Visible = false end)
-                        end
-                    end
-                end
-            end
         end
     end
 
@@ -543,17 +632,28 @@ local function mountKaitunOverlay()
     backdrop.ZIndex = 1
     backdrop.Parent = sg
 
+    -- Compact draggable window
     local root = Instance.new("Frame")
     root.Name = "Root"
-    root.Size = UDim2.new(1, 0, 1, 0)
+    root.Size = UDim2.new(0, 440, 0, 248)
+    root.Position = UDim2.new(0, 14, 0, 56)
     root.BackgroundColor3 = Color3.fromRGB(10, 14, 22)
-    root.BackgroundTransparency = 0
+    root.BackgroundTransparency = 0.05
     root.BorderSizePixel = 0
     root.ZIndex = 5
     root.Parent = sg
 
+    local rootCorner = Instance.new("UICorner")
+    rootCorner.CornerRadius = UDim.new(0, 8)
+    rootCorner.Parent = root
+
+    local rootScale = Instance.new("UIScale")
+    local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
+    rootScale.Scale = math.clamp(math.min(vp.X / 520, vp.Y / 340), 0.72, 1.0)
+    rootScale.Parent = root
+
     local header = Instance.new("Frame")
-    header.Size = UDim2.new(1, 0, 0, 44)
+    header.Size = UDim2.new(1, 0, 0, 34)
     header.BackgroundColor3 = Color3.fromRGB(24, 30, 42)
     header.BackgroundTransparency = 0
     header.BorderSizePixel = 0
@@ -561,53 +661,55 @@ local function mountKaitunOverlay()
     header.Parent = root
 
     local titleLbl = Instance.new("TextLabel")
-    titleLbl.Size = UDim2.new(1, -290, 1, 0)
-    titleLbl.Position = UDim2.new(0, 16, 0, 0)
+    titleLbl.Size = UDim2.new(1, -172, 1, 0)
+    titleLbl.Position = UDim2.new(0, 10, 0, 0)
     titleLbl.BackgroundTransparency = 1
-    titleLbl.TextTransparency = 0
     titleLbl.TextColor3 = Color3.fromRGB(241, 245, 249)
     titleLbl.Font = Enum.Font.GothamBold
-    titleLbl.TextSize = 15
+    titleLbl.TextSize = 12
     titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+    titleLbl.TextTruncate = Enum.TextTruncate.AtEnd
     titleLbl.Text = "APL v9.4.5 | Booting..."
     titleLbl.ZIndex = 7
     titleLbl.Parent = header
 
     local function makeHeaderBtn(text, offsetX, width)
         local btn = Instance.new("TextButton")
-        btn.Size = UDim2.new(0, width, 0, 32)
-        btn.Position = UDim2.new(1, offsetX, 0.5, -16)
+        btn.Size = UDim2.new(0, width, 0, 24)
+        btn.Position = UDim2.new(1, offsetX, 0.5, -12)
         btn.BackgroundColor3 = Color3.fromRGB(51, 65, 85)
-        btn.BackgroundTransparency = 0
         btn.BorderSizePixel = 0
-        btn.TextTransparency = 0
         btn.TextColor3 = Color3.fromRGB(248, 250, 252)
         btn.Font = Enum.Font.GothamBold
-        btn.TextSize = 12
+        btn.TextSize = 11
         btn.Text = text
         btn.ZIndex = 7
         btn.Parent = header
         return btn
     end
 
-    local uisBtn   = makeHeaderBtn("UIS",   -268, 54)
-    local minBtn   = makeHeaderBtn("-",     -206, 42)
-    local pauseBtn = makeHeaderBtn("PAUSE", -156, 142)
+    local uisBtn   = makeHeaderBtn("UIS",   -162, 38)
+    local minBtn   = makeHeaderBtn("-",     -120, 30)
+    local pauseBtn = makeHeaderBtn("PAUSE", -86,  80)
 
-    local bodyFrame = Instance.new("Frame")
-    bodyFrame.Size = UDim2.new(1, -32, 1, -124)
-    bodyFrame.Position = UDim2.new(0, 16, 0, 56)
+    local bodyFrame = Instance.new("ScrollingFrame")
+    bodyFrame.Size = UDim2.new(1, -16, 1, -86)
+    bodyFrame.Position = UDim2.new(0, 8, 0, 40)
     bodyFrame.BackgroundTransparency = 1
+    bodyFrame.BorderSizePixel = 0
+    bodyFrame.ScrollBarThickness = 2
+    bodyFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    bodyFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
     bodyFrame.ZIndex = 6
     bodyFrame.Parent = root
 
     local statsLbl = Instance.new("TextLabel")
-    statsLbl.Size = UDim2.new(1, 0, 1, 0)
+    statsLbl.Size = UDim2.new(1, -6, 0, 0)
+    statsLbl.AutomaticSize = Enum.AutomaticSize.Y
     statsLbl.BackgroundTransparency = 1
-    statsLbl.TextTransparency = 0
     statsLbl.TextColor3 = Color3.fromRGB(226, 232, 240)
     statsLbl.Font = Enum.Font.Code
-    statsLbl.TextSize = 15
+    statsLbl.TextSize = 11
     statsLbl.TextXAlignment = Enum.TextXAlignment.Left
     statsLbl.TextYAlignment = Enum.TextYAlignment.Top
     statsLbl.TextWrapped = true
@@ -615,11 +717,11 @@ local function mountKaitunOverlay()
     statsLbl.Parent = bodyFrame
 
     local bottomBar = Instance.new("ScrollingFrame")
-    bottomBar.Size = UDim2.new(1, -24, 0, 48)
-    bottomBar.Position = UDim2.new(0, 12, 1, -58)
+    bottomBar.Size = UDim2.new(1, -16, 0, 38)
+    bottomBar.Position = UDim2.new(0, 8, 1, -44)
     bottomBar.BackgroundTransparency = 1
     bottomBar.BorderSizePixel = 0
-    bottomBar.ScrollBarThickness = 3
+    bottomBar.ScrollBarThickness = 2
     bottomBar.ScrollingDirection = Enum.ScrollingDirection.X
     bottomBar.AutomaticCanvasSize = Enum.AutomaticSize.X
     bottomBar.CanvasSize = UDim2.new(0, 0, 0, 0)
@@ -628,51 +730,52 @@ local function mountKaitunOverlay()
 
     local layout = Instance.new("UIListLayout")
     layout.FillDirection = Enum.FillDirection.Horizontal
-    layout.Padding = UDim.new(0, 6)
+    layout.Padding = UDim.new(0, 5)
     layout.VerticalAlignment = Enum.VerticalAlignment.Center
     layout.Parent = bottomBar
 
     local function makeActionBtn(label, w)
         local b = Instance.new("TextButton")
-        b.Size = UDim2.new(0, w or 72, 0, 38)
+        b.Size = UDim2.new(0, w or 58, 0, 30)
         b.BackgroundColor3 = Color3.fromRGB(30, 41, 59)
-        b.BackgroundTransparency = 0
         b.BorderSizePixel = 0
-        b.TextTransparency = 0
         b.TextColor3 = Color3.fromRGB(241, 245, 249)
         b.Font = Enum.Font.GothamBold
-        b.TextSize = 11
+        b.TextSize = 10
         b.Text = label
         b.ZIndex = 7
         b.Parent = bottomBar
         return b
     end
 
-    local bossBtn  = makeActionBtn("BOSS", 68)
-    local diffBtn  = makeActionBtn("D" .. tostring(Config.Raid.StartDiff or 1), 52)
-    local focusBtn = makeActionBtn("LIM-MR", 74)
-    local batchBtn = makeActionBtn("x" .. tostring(Config.Summon.BatchSize or 50), 54)
-    local sumBtn   = makeActionBtn("SUM: ON", 82)
-    local d3Btn    = makeActionBtn("3D: ON", 96)
-    local bgBtn    = makeActionBtn("BG: OFF", 76)
-    local dropsBtn = makeActionBtn("DROPS", 74)
-    local rollBtn  = makeActionBtn("ROLL", 66)
-    local rstBtn   = makeActionBtn("RST", 58)
+    local bossBtn  = makeActionBtn("BOSS", 52)
+    local diffBtn  = makeActionBtn("D" .. tostring(Config.Raid.StartDiff or 1), 38)
+    local focusBtn = makeActionBtn("LIM-MR", 58)
+    local batchBtn = makeActionBtn("x" .. tostring(Config.Summon.BatchSize or 50), 42)
+    local sumBtn   = makeActionBtn("SUM: ON", 64)
+    local d3Btn    = makeActionBtn("3D: ON", 68)
+    local bgBtn    = makeActionBtn("BG: OFF", 58)
+    local dropsBtn = makeActionBtn("DROPS", 56)
+    local rollBtn  = makeActionBtn("ROLL", 50)
+    local rstBtn   = makeActionBtn("RST", 44)
 
+    -- Draggable minimized pill
     local miniPill = Instance.new("TextButton")
     miniPill.Visible = false
-    miniPill.Size = UDim2.new(0, 260, 0, 32)
-    miniPill.Position = UDim2.new(0.5, -130, 0, 8)
+    miniPill.Size = UDim2.new(0, 176, 0, 30)
+    miniPill.Position = UDim2.new(0, 14, 0, 12)
     miniPill.BackgroundColor3 = Color3.fromRGB(24, 30, 42)
-    miniPill.BackgroundTransparency = 0
     miniPill.BorderSizePixel = 0
-    miniPill.TextTransparency = 0
     miniPill.TextColor3 = Color3.fromRGB(241, 245, 249)
     miniPill.Font = Enum.Font.GothamBold
-    miniPill.TextSize = 12
-    miniPill.Text = "APL v9.4.5 (Tap to Expand)"
+    miniPill.TextSize = 11
+    miniPill.Text = "APL 9.4.5 (Drag/Tap)"
     miniPill.ZIndex = 10
     miniPill.Parent = sg
+
+    local miniCorner = Instance.new("UICorner")
+    miniCorner.CornerRadius = UDim.new(0, 6)
+    miniCorner.Parent = miniPill
 
     local showDrops = false
     local bgCover = false
@@ -696,6 +799,13 @@ local function mountKaitunOverlay()
         d3Btn.Text = d3Label
     end
 
+    attachDrag(header, root)
+    attachDrag(miniPill, miniPill, function()
+        root.Visible = true
+        miniPill.Visible = false
+        syncBackdrop()
+    end)
+
     uisBtn.MouseButton1Click:Connect(function()
         Config.UI.ShowStatsOverlay = not (Config.UI.ShowStatsOverlay ~= false)
         bodyFrame.Visible = Config.UI.ShowStatsOverlay ~= false
@@ -703,11 +813,6 @@ local function mountKaitunOverlay()
     minBtn.MouseButton1Click:Connect(function()
         root.Visible = false
         miniPill.Visible = true
-        syncBackdrop()
-    end)
-    miniPill.MouseButton1Click:Connect(function()
-        root.Visible = true
-        miniPill.Visible = false
         syncBackdrop()
     end)
     pauseBtn.MouseButton1Click:Connect(function()
@@ -800,6 +905,7 @@ local function mountKaitunOverlay()
             string.format("Breakdown: %s", formatDefeatedBreakdown()),
             showDrops and ("Drops: " .. table.concat(drops, ", ")) or ("Drops (" .. tostring(#drops) .. " items) -> tap DROPS"),
             string.format("Summon: %s (%d/%d)", tostring(State.LastSummonStatus), State.SummonSuccesses or 0, State.SummonAttempts or 0),
+            string.format("Gear: %s (eq:%d upg:%d)", tostring(State.LastGearStatus), State.GearEquips or 0, State.GearUpgrades or 0),
             string.format("GemPath: %s", tostring(Config.UI.GemLabelPath)),
         }, "\n")
     end
@@ -823,6 +929,13 @@ task.spawn(function()
                 recordBossDefeated(State.ActiveRaidBoss, State.ActiveRaidDiff)
             end
             callHook("EnsureAutoRaid")
+
+            local gearInterval = (Config.Gear and Config.Gear.GearMaintInterval) or 15
+            if (os.clock() - (State.LastGearMaintAt or 0)) >= gearInterval then
+                State.LastGearMaintAt = os.clock()
+                callHook("MaintainGear")
+            end
+
             if Config.Summon.AutoSummon then
                 local minGems = Config.Summon.MinGemsToSummon or 0
                 if not Config.Summon.WaitForGemTarget or (type(State.Gems) == "number" and State.Gems >= minGems) then
