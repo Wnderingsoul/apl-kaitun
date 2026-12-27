@@ -1,6 +1,6 @@
 -- ==========================================================================
 -- ANIME PIXEL LEGENDS - RAID-ONLY KAITUN (v9.4.5: CONSOLIDATED + OVERLAY)
--- PlayerGui-first KaitunOverlay • Blackout below UI • Hardcoded Raid Remotes
+-- PlayerGui-first KaitunOverlay • Blackout below UI • UNLOCK SHAPE + Badge
 -- ==========================================================================
 
 getgenv().KaitunConfig = getgenv().KaitunConfig or {
@@ -36,7 +36,10 @@ getgenv().KaitunConfig = getgenv().KaitunConfig or {
         },
         StartDiff = 1,
         AutoStartRaid = true,
+        AutoRejoinRaid = true,
         AutoStartInterval = 8,
+        PayloadShape = "auto",
+        CustomPayload = nil,
         TransferToHigherDiff = true,
         AutoEnableRaidFight = true,
         FailCooldownSeconds = 3600,
@@ -95,6 +98,9 @@ getgenv().KaitunConfig = getgenv().KaitunConfig or {
 
 local Config = getgenv().KaitunConfig
 Config.Raid.AutoStartRaid = (Config.Raid.AutoStartRaid ~= false)
+if Config.Raid.AutoRejoinRaid == nil then
+    Config.Raid.AutoRejoinRaid = Config.Raid.AutoStartRaid
+end
 Config.Raid.AutoStartInterval = tonumber(Config.Raid.AutoStartInterval) or 8
 
 local Players = game:GetService("Players")
@@ -109,9 +115,12 @@ local State = getgenv().KaitunState or {
     Running = true,
     Paused = false,
     AutoStartRaid = Config.Raid.AutoStartRaid,
+    AutoRejoinRaid = Config.Raid.AutoRejoinRaid,
     CurrentMode = "RaidIdle",
     ActiveRaidBoss = Config.Raid.BossId,
     ActiveRaidDiff = Config.Raid.StartDiff,
+    WinningRaidPayloadIndex = nil,
+    ProbeBusy = false,
     RaidRetryAt = 0,
     RaidProbeRetryAt = 0,
     LastAutoRaidAt = 0,
@@ -140,9 +149,11 @@ local State = getgenv().KaitunState or {
     MatchedLimitedTab = "LimitedPage",
 }
 State.Running = true
-if State.AutoStartRaid == nil then
-    State.AutoStartRaid = Config.Raid.AutoStartRaid
+State.ProbeBusy = false
+if State.AutoRejoinRaid == nil then
+    State.AutoRejoinRaid = (Config.Raid.AutoRejoinRaid ~= false)
 end
+State.AutoStartRaid = State.AutoRejoinRaid
 getgenv().KaitunState = State
 
 local RemotesRoot = ReplicatedStorage:FindFirstChild("Remotes") or ReplicatedStorage:WaitForChild("Remotes", 15)
@@ -433,6 +444,63 @@ local function getScanTargets()
     return targets
 end
 
+local function isRaidResponseHit(res)
+    if res == nil or res == false then return false end
+    if typeof(res) == "table" then
+        if res.error ~= nil or res.err ~= nil or res.success == false or res.ok == false then
+            return false
+        end
+    end
+    return true
+end
+
+local function buildRaidPayloads(bossId, diff)
+    return {
+        { "Start", bossId, diff },
+        { "Create", bossId, diff },
+        { "Enter", bossId, diff },
+        { "Join", bossId, diff },
+        { "Queue", bossId, diff },
+        { "StartRaid", bossId, diff },
+        { bossId, diff },
+        { bossId },
+        { { action = "Start", bossId = bossId, diff = diff, difficulty = diff } },
+        { { bossId = bossId, diff = diff, difficulty = diff } },
+    }
+end
+
+local function dumpTable(tbl, indent, seen)
+    indent = indent or 0
+    seen = seen or {}
+    if seen[tbl] then
+        print(string.rep("  ", indent) .. "<cycle>")
+        return
+    end
+    seen[tbl] = true
+    local count = 0
+    for k, v in pairs(tbl) do
+        count += 1
+        local pad = string.rep("  ", indent)
+        if typeof(v) == "table" then
+            print(string.format("%s[%s] = table", pad, tostring(k)))
+            dumpTable(v, indent + 1, seen)
+        else
+            print(string.format("%s[%s] = %s (%s)", pad, tostring(k), tostring(v), typeof(v)))
+        end
+    end
+    if count == 0 then
+        print(string.rep("  ", indent) .. "<empty table>")
+    end
+end
+
+local function formatArgs(args)
+    local out = {}
+    for _, v in ipairs(args) do
+        table.insert(out, typeof(v) == "table" and "{table}" or tostring(v))
+    end
+    return table.concat(out, ", ")
+end
+
 local BlackoutGui = nil
 local HiddenGuis = {}
 
@@ -583,6 +651,48 @@ Hooks = {
 
         State.LastGearStatus = actions > 0 and string.format("OK (%d)", actions) or "Probe miss"
     end,
+    ProbeRaidRemotes = function(bossId, diff)
+        if State.ProbeBusy then return end
+        State.ProbeBusy = true
+        bossId = bossId or State.ActiveRaidBoss or Config.Raid.BossId
+        diff = tonumber(diff or State.ActiveRaidDiff or Config.Raid.StartDiff) or 1
+
+        local raidRF = getRemote("Raid")
+        if not raidRF or not raidRF:IsA("RemoteFunction") then
+            State.LastSummonStatus = "Probe: Remotes.Raid missing"
+            warn("[Kaitun] ProbeRaidRemotes: Remotes.Raid RemoteFunction not found")
+            State.ProbeBusy = false
+            return
+        end
+
+        local shapes = buildRaidPayloads(bossId, diff)
+        local winner = nil
+        State.LastSummonStatus = "Probing Raid shapes..."
+        print(string.format("[Kaitun] Probing Remotes.Raid (%s, D%d)...", tostring(bossId), diff))
+
+        for i, args in ipairs(shapes) do
+            local ok, res = pcall(raidRF.InvokeServer, raidRF, table.unpack(args))
+            print(string.format("[Probe %d] ok=%s res=%s (%s) args=(%s)",
+                i, tostring(ok), tostring(res), typeof(res), formatArgs(args)))
+            if ok and typeof(res) == "table" then
+                dumpTable(res, 1, {})
+            end
+            if ok and isRaidResponseHit(res) then
+                winner = i
+                State.WinningRaidPayloadIndex = i
+                State.LastSummonStatus = string.format("Probe WIN #%d", i)
+                warn("[Kaitun] Probe WINNER on shape #" .. tostring(i))
+                break
+            end
+            task.wait(0.35)
+        end
+
+        if not winner then
+            State.LastSummonStatus = "Probe: no hit"
+            warn("[Kaitun] Probe finished with no hit.")
+        end
+        State.ProbeBusy = false
+    end,
     StartRaid = function(bossId, diff)
         bossId = bossId or State.ActiveRaidBoss or Config.Raid.BossId
         diff = tonumber(diff or State.ActiveRaidDiff or Config.Raid.StartDiff) or 1
@@ -617,37 +727,64 @@ Hooks = {
         end
 
         local hit = false
-        local payloads = {
-            { "Start", bossId, diff },
-            { "Create", bossId, diff },
-            { "Enter", bossId, diff },
-            { "Join", bossId, diff },
-            { bossId, diff },
-            { { bossId = bossId, diff = diff, difficulty = diff } },
-        }
+        local payloads = buildRaidPayloads(bossId, diff)
+        local customArgs = nil
+        if Config.Raid.PayloadShape == "custom" and Config.Raid.CustomPayload ~= nil then
+            if type(Config.Raid.CustomPayload) == "function" then
+                local okFn, built = pcall(Config.Raid.CustomPayload, bossId, diff)
+                if okFn and type(built) == "table" then customArgs = built end
+            elseif type(Config.Raid.CustomPayload) == "table" then
+                customArgs = Config.Raid.CustomPayload
+            end
+        end
 
         if os.clock() >= (State.RaidProbeRetryAt or 0) then
-            for _, rem in ipairs(candidates) do
-                if rem:IsA("RemoteFunction") then
-                    for _, args in ipairs(payloads) do
-                        local ok, res = pcall(rem.InvokeServer, rem, table.unpack(args))
-                        if ok and res ~= nil then
-                            hit = true
-                            State.LastSummonStatus = "Raid RF: " .. rem.Name
-                            break
-                        end
-                    end
-                elseif rem:IsA("RemoteEvent") then
-                    for _, args in ipairs(payloads) do
-                        local ok = pcall(rem.FireServer, rem, table.unpack(args))
-                        if ok then
-                            hit = true
-                            State.LastSummonStatus = "Raid RE: " .. rem.Name
-                            break
-                        end
+            local primaryRaid = getRemote("Raid")
+            if primaryRaid and primaryRaid:IsA("RemoteFunction") and customArgs then
+                local ok, res = pcall(primaryRaid.InvokeServer, primaryRaid, table.unpack(customArgs))
+                if ok and isRaidResponseHit(res) then
+                    hit = true
+                    State.LastSummonStatus = "Raid RF custom hit"
+                end
+            end
+
+            if not hit and primaryRaid and primaryRaid:IsA("RemoteFunction") and State.WinningRaidPayloadIndex then
+                local locked = payloads[State.WinningRaidPayloadIndex]
+                if locked then
+                    local ok, res = pcall(primaryRaid.InvokeServer, primaryRaid, table.unpack(locked))
+                    if ok and isRaidResponseHit(res) then
+                        hit = true
+                        State.LastSummonStatus = string.format("Raid RF #%d", State.WinningRaidPayloadIndex)
                     end
                 end
-                if hit then break end
+            end
+
+            if not hit then
+                for _, rem in ipairs(candidates) do
+                    if rem:IsA("RemoteFunction") then
+                        for idx, args in ipairs(payloads) do
+                            local ok, res = pcall(rem.InvokeServer, rem, table.unpack(args))
+                            if ok and isRaidResponseHit(res) then
+                                hit = true
+                                if rem == primaryRaid then
+                                    State.WinningRaidPayloadIndex = idx
+                                end
+                                State.LastSummonStatus = string.format("Raid RF %s #%d", rem.Name, idx)
+                                break
+                            end
+                        end
+                    elseif rem:IsA("RemoteEvent") then
+                        for _, args in ipairs(payloads) do
+                            local ok = pcall(rem.FireServer, rem, table.unpack(args))
+                            if ok then
+                                hit = true
+                                State.LastSummonStatus = "Raid RE: " .. rem.Name
+                                break
+                            end
+                        end
+                    end
+                    if hit then break end
+                end
             end
 
             if not hit then
@@ -808,7 +945,7 @@ local function mountKaitunOverlay()
     header.Parent = root
 
     local titleLbl = Instance.new("TextLabel")
-    titleLbl.Size = UDim2.new(1, -172, 1, 0)
+    titleLbl.Size = UDim2.new(1, -268, 1, 0)
     titleLbl.Position = UDim2.new(0, 10, 0, 0)
     titleLbl.BackgroundTransparency = 1
     titleLbl.TextColor3 = Color3.fromRGB(241, 245, 249)
@@ -819,6 +956,24 @@ local function mountKaitunOverlay()
     titleLbl.Text = "APL v9.4.5 | Booting..."
     titleLbl.ZIndex = 22
     titleLbl.Parent = header
+
+    local rejoinBadge = Instance.new("TextLabel")
+    rejoinBadge.Name = "RejoinPausedBadge"
+    rejoinBadge.Visible = false
+    rejoinBadge.Size = UDim2.new(0, 92, 0, 22)
+    rejoinBadge.Position = UDim2.new(1, -258, 0.5, -11)
+    rejoinBadge.BackgroundColor3 = Color3.fromRGB(127, 29, 29)
+    rejoinBadge.BorderSizePixel = 0
+    rejoinBadge.TextColor3 = Color3.fromRGB(254, 226, 226)
+    rejoinBadge.Font = Enum.Font.GothamBold
+    rejoinBadge.TextSize = 10
+    rejoinBadge.Text = "REJOIN PAUSED"
+    rejoinBadge.ZIndex = 22
+    rejoinBadge.Parent = header
+
+    local badgeCorner = Instance.new("UICorner")
+    badgeCorner.CornerRadius = UDim.new(0, 4)
+    badgeCorner.Parent = rejoinBadge
 
     local function makeHeaderBtn(text, offsetX, width)
         local btn = Instance.new("TextButton")
@@ -895,16 +1050,19 @@ local function mountKaitunOverlay()
         return b
     end
 
-    local bossBtn     = makeActionBtn("BOSS", 52)
-    local diffBtn     = makeActionBtn("D" .. tostring(Config.Raid.StartDiff or 1), 38)
-    local autoRaidBtn = makeActionBtn(State.AutoStartRaid and "RAID: ON" or "RAID: OFF", 76)
-    local focusBtn    = makeActionBtn("LIM-MR", 58)
-    local batchBtn    = makeActionBtn("x" .. tostring(Config.Summon.BatchSize or 50), 42)
-    local sumBtn      = makeActionBtn("SUM: ON", 64)
-    local d3Btn       = makeActionBtn("3D: ON", 74)
-    local dropsBtn    = makeActionBtn("DROPS", 56)
-    local rollBtn     = makeActionBtn("ROLL", 50)
-    local rstBtn      = makeActionBtn("RST", 44)
+    local bossBtn      = makeActionBtn("BOSS", 52)
+    local diffBtn      = makeActionBtn("D" .. tostring(Config.Raid.StartDiff or 1), 38)
+    local raidStartBtn = makeActionBtn("RAID START", 84)
+    local rejoinBtn    = makeActionBtn(State.AutoRejoinRaid and "REJOIN: ON" or "REJOIN: OFF", 86)
+    local probeBtn     = makeActionBtn("PROBE", 58)
+    local unlockBtn    = makeActionBtn("UNLOCK SHAPE", 88)
+    local focusBtn     = makeActionBtn("LIM-MR", 58)
+    local batchBtn     = makeActionBtn("x" .. tostring(Config.Summon.BatchSize or 50), 42)
+    local sumBtn       = makeActionBtn("SUM: ON", 64)
+    local d3Btn        = makeActionBtn("3D: ON", 74)
+    local dropsBtn     = makeActionBtn("DROPS", 56)
+    local rollBtn      = makeActionBtn("ROLL", 50)
+    local rstBtn       = makeActionBtn("RST", 44)
 
     local miniPill = Instance.new("TextButton")
     miniPill.Visible = false
@@ -933,6 +1091,13 @@ local function mountKaitunOverlay()
         d3Btn.Text = d3Label
     end
 
+    local function triggerManualRaid()
+        State.RaidProbeRetryAt = 0
+        State.RaidRetryAt = 0
+        State.LastAutoRaidAt = os.clock()
+        task.spawn(Hooks.StartRaid, State.ActiveRaidBoss, State.ActiveRaidDiff)
+    end
+
     attachDrag(header, root)
     attachDrag(miniPill, miniPill, function()
         root.Visible = true
@@ -959,25 +1124,48 @@ local function mountKaitunOverlay()
         end
         State.ActiveRaidBoss = list[idx]
         Config.Raid.BossId = State.ActiveRaidBoss
-        State.RaidProbeRetryAt = 0
-        task.spawn(Hooks.StartRaid, State.ActiveRaidBoss, State.ActiveRaidDiff)
+        if State.AutoRejoinRaid then
+            triggerManualRaid()
+        end
     end)
     diffBtn.MouseButton1Click:Connect(function()
         State.ActiveRaidDiff = (tonumber(State.ActiveRaidDiff) or 1) % 3 + 1
         Config.Raid.StartDiff = State.ActiveRaidDiff
-        State.RaidProbeRetryAt = 0
-        task.spawn(Hooks.StartRaid, State.ActiveRaidBoss, State.ActiveRaidDiff)
-    end)
-    autoRaidBtn.MouseButton1Click:Connect(function()
-        local nextVal = not (State.AutoStartRaid ~= false)
-        State.AutoStartRaid = nextVal
-        Config.Raid.AutoStartRaid = nextVal
-        autoRaidBtn.Text = nextVal and "RAID: ON" or "RAID: OFF"
-        if nextVal and not State.Paused then
-            State.RaidProbeRetryAt = 0
-            State.LastAutoRaidAt = os.clock()
-            task.spawn(Hooks.StartRaid, State.ActiveRaidBoss, State.ActiveRaidDiff)
+        if State.AutoRejoinRaid then
+            triggerManualRaid()
         end
+    end)
+    raidStartBtn.MouseButton1Click:Connect(function()
+        triggerManualRaid()
+    end)
+    rejoinBtn.MouseButton1Click:Connect(function()
+        local nextVal = not (State.AutoRejoinRaid ~= false)
+        State.AutoRejoinRaid = nextVal
+        State.AutoStartRaid = nextVal
+        Config.Raid.AutoRejoinRaid = nextVal
+        Config.Raid.AutoStartRaid = nextVal
+        rejoinBtn.Text = nextVal and "REJOIN: ON" or "REJOIN: OFF"
+        rejoinBadge.Visible = not nextVal
+        if nextVal and not State.Paused then
+            triggerManualRaid()
+        end
+    end)
+    probeBtn.MouseButton1Click:Connect(function()
+        probeBtn.Text = "PROBING"
+        task.spawn(function()
+            Hooks.ProbeRaidRemotes(State.ActiveRaidBoss, State.ActiveRaidDiff)
+            if probeBtn and probeBtn.Parent then
+                probeBtn.Text = "PROBE"
+            end
+        end)
+    end)
+    unlockBtn.MouseButton1Click:Connect(function()
+        State.WinningRaidPayloadIndex = nil
+        State.RaidProbeRetryAt = 0
+        State.RaidRetryAt = 0
+        State.LastAutoRaidAt = 0
+        State.LastSummonStatus = "Shape unlocked"
+        pcall(OverlayApi.Refresh)
     end)
     focusBtn.MouseButton1Click:Connect(function()
         if Config.Summon.LimitedFocus == "MASK_REAPERS" then
@@ -1011,7 +1199,7 @@ local function mountKaitunOverlay()
     rstBtn.MouseButton1Click:Connect(function()
         State.GemsSpent, State.Secrets, State.Divines, State.BossesDefeated = 0, 0, 0, 0
         State.DefeatedByBoss, State.LastDefeatText = {}, "None yet"
-        State.RaidProbeRetryAt, State.RaidRetryAt = 0, 0
+        State.RaidProbeRetryAt, State.RaidRetryAt, State.WinningRaidPayloadIndex = 0, 0, nil
     end)
 
     OverlayApi.Refresh = function()
@@ -1026,12 +1214,15 @@ local function mountKaitunOverlay()
         local retryRem = math.max(0, math.ceil((State.RaidRetryAt or 0) - os.clock()))
         local gemText = type(liveGems) == "number" and tostring(liveGems) or "N/A"
         local drops = (Config.Raid.BossDrops and Config.Raid.BossDrops[bossId]) or {}
-        local autoRaidOn = (State.AutoStartRaid ~= false)
+        local rejoinOn = (State.AutoRejoinRaid ~= false)
 
+        rejoinBadge.Visible = not rejoinOn
         titleLbl.Text = string.format("APL v9.4.5 | %s | Gems:%s", tostring(bossLabel), gemText)
         pauseBtn.Text = State.Paused and "RESUME" or "PAUSE"
         diffBtn.Text = "D" .. tostring(diff)
-        autoRaidBtn.Text = autoRaidOn and "RAID: ON" or "RAID: OFF"
+        raidStartBtn.Text = "RAID START"
+        rejoinBtn.Text = rejoinOn and "REJOIN: ON" or "REJOIN: OFF"
+        if not State.ProbeBusy then probeBtn.Text = "PROBE" end
         batchBtn.Text = "x" .. tostring(Config.Summon.BatchSize or 50)
         sumBtn.Text = (Config.Summon.AutoSummon ~= false) and "SUM: ON" or "SUM: OFF"
         d3Btn.Text = d3Label
@@ -1039,7 +1230,7 @@ local function mountKaitunOverlay()
         statsLbl.Text = table.concat({
             string.format("Lv: %s | Power: %s | Mode: %s", tostring(lv), tostring(power), tostring(State.CurrentMode)),
             string.format("Boss: %s (%s) | Diff: %s (Rec %s)", tostring(bossLabel), tostring(bossId), tostring(meta.name), tostring(meta.recPower)),
-            string.format("AutoRaid: %s (%.0fs) | Retry: %ds", autoRaidOn and "ON" or "OFF", tonumber(Config.Raid.AutoStartInterval) or 8, retryRem),
+            string.format("Rejoin: %s (%.0fs) | Retry: %ds | Shape: %s", rejoinOn and "ON" or "OFF", tonumber(Config.Raid.AutoStartInterval) or 8, retryRem, tostring(State.WinningRaidPayloadIndex or Config.Raid.PayloadShape)),
             string.format("Focus: %s (x%s) | Tab: %s", tostring(Config.Summon.LimitedFocus), tostring(Config.Summon.BatchSize), tostring(State.MatchedLimitedTab)),
             string.format("Gems: %s%s | Spent: %s", gemText, LiveGem.BoundObj and " [LOCKED]" or "", tostring(State.GemsSpent or 0)),
             string.format("Secrets: %s | Divines: %s", tostring(State.Secrets or 0), tostring(State.Divines or 0)),
@@ -1081,9 +1272,9 @@ task.spawn(function()
             end
             callHook("EnsureAutoRaid")
 
-            local autoRaidOn = (State.AutoStartRaid ~= false)
+            local rejoinOn = (State.AutoRejoinRaid ~= false)
             local raidInterval = tonumber(Config.Raid.AutoStartInterval) or 8
-            if autoRaidOn
+            if rejoinOn
                 and State.CurrentMode ~= "Raid"
                 and os.clock() >= (State.RaidRetryAt or 0)
                 and (os.clock() - (State.LastAutoRaidAt or 0)) >= raidInterval
