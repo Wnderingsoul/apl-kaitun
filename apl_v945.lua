@@ -1,6 +1,6 @@
 -- ==========================================================================
 -- ANIME PIXEL LEGENDS - RAID-ONLY KAITUN (v9.4.5: CONSOLIDATED + OVERLAY)
--- PlayerGui-first KaitunOverlay • Compact drag/minimize • Gear + Raid hooks
+-- PlayerGui-first KaitunOverlay • KaitunBlackout • Gear + Raid hooks
 -- ==========================================================================
 
 getgenv().KaitunConfig = getgenv().KaitunConfig or {
@@ -376,6 +376,73 @@ local function scanGearRemotes()
     return found
 end
 
+local function fireRaidGuiFallback(bossId, diff)
+    local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+    if not pg then return false end
+    local targetLower = string.lower(tostring(bossId or ""))
+    for _, obj in ipairs(pg:GetDescendants()) do
+        if obj:IsA("GuiButton") then
+            local n = string.lower(obj.Name)
+            local t = obj:IsA("TextButton") and string.lower(obj.Text or "") or ""
+            if string.find(n, "raid", 1, true)
+                or string.find(n, "start", 1, true)
+                or string.find(t, "start", 1, true)
+                or (targetLower ~= "" and string.find(n, targetLower, 1, true))
+            then
+                if fireGuiClick(obj) then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local BlackoutGui = nil
+
+local function setFullBlackout(enabled)
+    local parent = nil
+    if gethui then
+        local ok, h = pcall(gethui)
+        if ok and h then parent = h end
+    end
+    if not parent then
+        parent = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+    end
+    if not parent then return end
+
+    if enabled then
+        if not BlackoutGui or not BlackoutGui.Parent then
+            local sg = Instance.new("ScreenGui")
+            sg.Name = "KaitunBlackout"
+            sg.ResetOnSpawn = false
+            sg.IgnoreGuiInset = true
+            sg.DisplayOrder = 2147483646
+            sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+            sg.Parent = parent
+
+            local frame = Instance.new("Frame")
+            frame.Name = "BlackoutFrame"
+            frame.Size = UDim2.new(1, 0, 1, 0)
+            frame.Position = UDim2.new(0, 0, 0, 0)
+            frame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+            frame.BackgroundTransparency = 0
+            frame.BorderSizePixel = 0
+            frame.Active = true
+            frame.Parent = sg
+
+            BlackoutGui = sg
+        end
+        BlackoutGui.Enabled = true
+        pcall(function() RunService:Set3dRenderingEnabled(false) end)
+    else
+        if BlackoutGui then
+            BlackoutGui.Enabled = false
+        end
+        pcall(function() RunService:Set3dRenderingEnabled(true) end)
+    end
+end
+
 local Hooks
 local function callHook(name, ...)
     local fn = Hooks and Hooks[name]
@@ -454,7 +521,7 @@ Hooks = {
                 if rem:IsA("RemoteFunction") then
                     ok = pcall(rem.InvokeServer, rem, "UpgradeMax", maxLv) or pcall(rem.InvokeServer, rem, maxLv)
                 elseif rem:IsA("RemoteEvent") then
-                    ok = pcall(rem.FireServer, rem, "UpgradeMax", maxLv) or pcall(rem.FireServer, rem, maxLv)
+                    ok = pcall(rem.FireServer, rem, "UpgradeMax", maxLv) or pcall(rem.FireServer, rem)
                 end
                 if ok then
                     State.GearUpgrades = (State.GearUpgrades or 0) + 1
@@ -466,58 +533,84 @@ Hooks = {
         State.LastGearStatus = actions > 0 and string.format("OK (%d)", actions) or "Probe miss"
     end,
     StartRaid = function(bossId, diff)
+        bossId = bossId or State.ActiveRaidBoss or Config.Raid.BossId
+        diff = tonumber(diff or State.ActiveRaidDiff or Config.Raid.StartDiff) or 1
         State.ActiveRaidBoss = bossId
         State.ActiveRaidDiff = diff
+        Config.Raid.BossId = bossId
+        Config.Raid.StartDiff = diff
         setMode("Raid")
-        local now = os.clock()
-        local probeCooldown = math.min(Config.Raid.FailCooldownSeconds or 3600, 15)
 
         local candidates = {}
         for _, inst in ipairs(RemotesRoot:GetDescendants()) do
             if inst:IsA("RemoteFunction") or inst:IsA("RemoteEvent") then
                 local lower = string.lower(inst.Name)
-                if string.find(lower, "raid", 1, true) or string.find(lower, "boss", 1, true) or string.find(lower, "dungeon", 1, true) then
+                if string.find(lower, "raid", 1, true)
+                    or string.find(lower, "boss", 1, true)
+                    or string.find(lower, "dungeon", 1, true)
+                    or string.find(lower, "queue", 1, true)
+                    or string.find(lower, "match", 1, true)
+                then
                     table.insert(candidates, inst)
                 end
             end
         end
 
         local hit = false
-        if now >= (State.RaidProbeRetryAt or 0) then
+        local payloads = {
+            { "Start", bossId, diff },
+            { "Create", bossId, diff },
+            { "Enter", bossId, diff },
+            { "Join", bossId, diff },
+            { bossId, diff },
+            { { bossId = bossId, diff = diff, difficulty = diff } },
+        }
+
+        if os.clock() >= (State.RaidProbeRetryAt or 0) then
             for _, rem in ipairs(candidates) do
                 if rem:IsA("RemoteFunction") then
-                    for _, args in ipairs({
-                        { "Start", bossId, diff },
-                        { "Create", bossId, diff },
-                        { "Enter", bossId, diff },
-                        { bossId, diff },
-                    }) do
+                    for _, args in ipairs(payloads) do
                         local ok, res = pcall(rem.InvokeServer, rem, table.unpack(args))
-                        if ok and res ~= nil then hit = true; break end
+                        if ok and res ~= nil then
+                            hit = true
+                            State.LastSummonStatus = "Raid RF: " .. rem.Name
+                            break
+                        end
                     end
                 elseif rem:IsA("RemoteEvent") then
-                    for _, args in ipairs({
-                        { "Start", bossId, diff },
-                        { "Create", bossId, diff },
-                        { bossId, diff },
-                    }) do
+                    for _, args in ipairs(payloads) do
                         local ok = pcall(rem.FireServer, rem, table.unpack(args))
-                        if ok then hit = true; break end
+                        if ok then
+                            hit = true
+                            State.LastSummonStatus = "Raid RE: " .. rem.Name
+                            break
+                        end
                     end
                 end
                 if hit then break end
             end
 
+            if not hit and fireRaidGuiFallback(bossId, diff) then
+                hit = true
+                State.LastSummonStatus = "Raid UI click"
+            end
+
             if not hit then
-                State.RaidProbeRetryAt = now + probeCooldown
-                State.RaidRetryAt = now + probeCooldown
+                local probeCooldown = math.min(Config.Raid.FailCooldownSeconds or 3600, 15)
+                State.RaidProbeRetryAt = os.clock() + probeCooldown
+                State.RaidRetryAt = os.clock() + 5
                 setMode("RaidIdle")
                 local names = {}
-                for _, c in ipairs(candidates) do table.insert(names, c.Name .. ":" .. c.ClassName) end
-                State.LastSummonStatus = "Raid remotes: " .. (#names > 0 and table.concat(names, ",") or "none")
-                warn("[Kaitun] StartRaid miss. Candidates:", State.LastSummonStatus)
+                for i = 1, math.min(#candidates, 6) do
+                    table.insert(names, candidates[i].Name .. ":" .. candidates[i].ClassName)
+                end
+                State.LastSummonStatus = "No raid trigger (" .. (#names > 0 and table.concat(names, ",") or "0 remotes") .. ")"
+                warn("[Kaitun] StartRaid miss:", State.LastSummonStatus)
+            else
+                State.RaidRetryAt = 0
             end
         end
+
         safeFire("Ready")
     end,
     SummonBatch = function()
@@ -556,7 +649,7 @@ Hooks = {
 }
 
 -- ==========================================================================
--- KAITUN OVERLAY UI (Compact + Draggable + Minimizable + 3D Lock Guard)
+-- KAITUN OVERLAY UI (Compact + Draggable + Minimizable + KaitunBlackout)
 -- ==========================================================================
 local OverlayApi = { Refresh = function() end, Destroy = function() end }
 
@@ -621,16 +714,6 @@ local function mountKaitunOverlay()
     sg.IgnoreGuiInset = true
     sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
     sg.Parent = parent
-
-    local backdrop = Instance.new("Frame")
-    backdrop.Name = "Backdrop"
-    backdrop.Visible = false
-    backdrop.Size = UDim2.new(1, 0, 1, 0)
-    backdrop.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-    backdrop.BackgroundTransparency = 0
-    backdrop.BorderSizePixel = 0
-    backdrop.ZIndex = 1
-    backdrop.Parent = sg
 
     -- Compact draggable window
     local root = Instance.new("Frame")
@@ -753,8 +836,7 @@ local function mountKaitunOverlay()
     local focusBtn = makeActionBtn("LIM-MR", 58)
     local batchBtn = makeActionBtn("x" .. tostring(Config.Summon.BatchSize or 50), 42)
     local sumBtn   = makeActionBtn("SUM: ON", 64)
-    local d3Btn    = makeActionBtn("3D: ON", 68)
-    local bgBtn    = makeActionBtn("BG: OFF", 58)
+    local d3Btn    = makeActionBtn("3D: ON", 74)
     local dropsBtn = makeActionBtn("DROPS", 56)
     local rollBtn  = makeActionBtn("ROLL", 50)
     local rstBtn   = makeActionBtn("RST", 44)
@@ -778,24 +860,12 @@ local function mountKaitunOverlay()
     miniCorner.Parent = miniPill
 
     local showDrops = false
-    local bgCover = false
     local d3Label = "3D: ON"
-
-    local function syncBackdrop()
-        backdrop.Visible = (not root.Visible) and bgCover
-        bgBtn.Text = bgCover and "BG: ON" or "BG: OFF"
-    end
 
     local function apply3dToggle()
         local disable3d = Config.Render.Disable3DRendering == true
-        local ok = pcall(function() RunService:Set3dRenderingEnabled(not disable3d) end)
-        if not disable3d then
-            d3Label = "3D: ON"
-        elseif ok then
-            d3Label = "3D: OFF"
-        else
-            d3Label = "3D: LOCKED"
-        end
+        setFullBlackout(disable3d)
+        d3Label = disable3d and "3D: BLACK" or "3D: ON"
         d3Btn.Text = d3Label
     end
 
@@ -803,7 +873,6 @@ local function mountKaitunOverlay()
     attachDrag(miniPill, miniPill, function()
         root.Visible = true
         miniPill.Visible = false
-        syncBackdrop()
     end)
 
     uisBtn.MouseButton1Click:Connect(function()
@@ -813,7 +882,6 @@ local function mountKaitunOverlay()
     minBtn.MouseButton1Click:Connect(function()
         root.Visible = false
         miniPill.Visible = true
-        syncBackdrop()
     end)
     pauseBtn.MouseButton1Click:Connect(function()
         State.Paused = not State.Paused
@@ -827,11 +895,13 @@ local function mountKaitunOverlay()
         end
         State.ActiveRaidBoss = list[idx]
         Config.Raid.BossId = State.ActiveRaidBoss
+        State.RaidProbeRetryAt = 0
         task.spawn(Hooks.StartRaid, State.ActiveRaidBoss, State.ActiveRaidDiff)
     end)
     diffBtn.MouseButton1Click:Connect(function()
         State.ActiveRaidDiff = (tonumber(State.ActiveRaidDiff) or 1) % 3 + 1
         Config.Raid.StartDiff = State.ActiveRaidDiff
+        State.RaidProbeRetryAt = 0
         task.spawn(Hooks.StartRaid, State.ActiveRaidBoss, State.ActiveRaidDiff)
     end)
     focusBtn.MouseButton1Click:Connect(function()
@@ -861,10 +931,6 @@ local function mountKaitunOverlay()
         Config.Render.Disable3DRendering = not (Config.Render.Disable3DRendering == true)
         apply3dToggle()
     end)
-    bgBtn.MouseButton1Click:Connect(function()
-        bgCover = not bgCover
-        syncBackdrop()
-    end)
     dropsBtn.MouseButton1Click:Connect(function() showDrops = not showDrops end)
     rollBtn.MouseButton1Click:Connect(function() task.spawn(Hooks.SummonBatch) end)
     rstBtn.MouseButton1Click:Connect(function()
@@ -892,7 +958,6 @@ local function mountKaitunOverlay()
         batchBtn.Text = "x" .. tostring(Config.Summon.BatchSize or 50)
         sumBtn.Text = (Config.Summon.AutoSummon ~= false) and "SUM: ON" or "SUM: OFF"
         d3Btn.Text = d3Label
-        bgBtn.Text = bgCover and "BG: ON" or "BG: OFF"
 
         statsLbl.Text = table.concat({
             string.format("Lv: %s | Power: %s | Mode: %s", tostring(lv), tostring(power), tostring(State.CurrentMode)),
@@ -910,8 +975,12 @@ local function mountKaitunOverlay()
         }, "\n")
     end
 
-    OverlayApi.Destroy = function() if sg and sg.Parent then sg:Destroy() end end
-    syncBackdrop()
+    OverlayApi.Destroy = function()
+        if BlackoutGui and BlackoutGui.Parent then BlackoutGui:Destroy() end
+        if sg and sg.Parent then sg:Destroy() end
+    end
+
+    apply3dToggle()
     OverlayApi.Refresh()
 end
 
