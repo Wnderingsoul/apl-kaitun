@@ -1,6 +1,6 @@
 -- ==========================================================================
 -- ANIME PIXEL LEGENDS - RAID-ONLY KAITUN (v9.4.5: CONSOLIDATED + OVERLAY)
--- PlayerGui-first KaitunOverlay • KaitunBlackout • AutoRaid + Gear + Hooks
+-- PlayerGui-first KaitunOverlay • Blackout below UI • AutoRaid + Gear
 -- ==========================================================================
 
 getgenv().KaitunConfig = getgenv().KaitunConfig or {
@@ -409,17 +409,32 @@ local function fireRaidGuiFallback(bossId, diff)
 end
 
 local BlackoutGui = nil
+local HiddenGuis = {}
+
+local function setGameGuisHidden(hidden)
+    local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+    if not pg then return end
+    if hidden then
+        HiddenGuis = {}
+        for _, gui in ipairs(pg:GetChildren()) do
+            if gui:IsA("ScreenGui") and gui.Name ~= "KaitunOverlay" and gui.Name ~= "KaitunBlackout" and gui.Enabled then
+                HiddenGuis[gui] = true
+                pcall(function() gui.Enabled = false end)
+            end
+        end
+    else
+        for gui, _ in pairs(HiddenGuis) do
+            if gui and gui.Parent then
+                pcall(function() gui.Enabled = true end)
+            end
+        end
+        HiddenGuis = {}
+    end
+end
 
 local function setFullBlackout(enabled)
-    local parent = nil
-    if gethui then
-        local ok, h = pcall(gethui)
-        if ok and h then parent = h end
-    end
-    if not parent then
-        parent = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
-    end
-    if not parent then return end
+    local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+    if not pg then return end
 
     if enabled then
         if not BlackoutGui or not BlackoutGui.Parent then
@@ -427,9 +442,9 @@ local function setFullBlackout(enabled)
             sg.Name = "KaitunBlackout"
             sg.ResetOnSpawn = false
             sg.IgnoreGuiInset = true
-            sg.DisplayOrder = 2147483646
+            sg.DisplayOrder = 1
             sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-            sg.Parent = parent
+            sg.Parent = pg
 
             local frame = Instance.new("Frame")
             frame.Name = "BlackoutFrame"
@@ -438,17 +453,19 @@ local function setFullBlackout(enabled)
             frame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
             frame.BackgroundTransparency = 0
             frame.BorderSizePixel = 0
-            frame.Active = true
+            frame.Active = false
             frame.Parent = sg
 
             BlackoutGui = sg
         end
         BlackoutGui.Enabled = true
+        setGameGuisHidden(true)
         pcall(function() RunService:Set3dRenderingEnabled(false) end)
     else
         if BlackoutGui then
             BlackoutGui.Enabled = false
         end
+        setGameGuisHidden(false)
         pcall(function() RunService:Set3dRenderingEnabled(true) end)
     end
 end
@@ -460,7 +477,6 @@ local function callHook(name, ...)
 end
 
 local function resolveUiParent()
-    -- Prefer PlayerGui first so executor gethui() dimming/veils do not wash out KaitunOverlay
     local pg = LocalPlayer and (LocalPlayer:FindFirstChild("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5))
     if pg then return pg end
     if gethui then
@@ -659,7 +675,7 @@ Hooks = {
 }
 
 -- ==========================================================================
--- KAITUN OVERLAY UI (Compact + Draggable + Minimizable + KaitunBlackout)
+-- KAITUN OVERLAY UI (Compact + Draggable + Minimizable + Blackout Below UI)
 -- ==========================================================================
 local OverlayApi = { Refresh = function() end, Destroy = function() end }
 
@@ -725,15 +741,14 @@ local function mountKaitunOverlay()
     sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
     sg.Parent = parent
 
-    -- Compact draggable window
     local root = Instance.new("Frame")
     root.Name = "Root"
     root.Size = UDim2.new(0, 440, 0, 248)
     root.Position = UDim2.new(0, 14, 0, 56)
     root.BackgroundColor3 = Color3.fromRGB(10, 14, 22)
-    root.BackgroundTransparency = 0.05
+    root.BackgroundTransparency = 0
     root.BorderSizePixel = 0
-    root.ZIndex = 5
+    root.ZIndex = 20
     root.Parent = sg
 
     local rootCorner = Instance.new("UICorner")
@@ -750,7 +765,7 @@ local function mountKaitunOverlay()
     header.BackgroundColor3 = Color3.fromRGB(24, 30, 42)
     header.BackgroundTransparency = 0
     header.BorderSizePixel = 0
-    header.ZIndex = 6
+    header.ZIndex = 21
     header.Parent = root
 
     local titleLbl = Instance.new("TextLabel")
@@ -763,7 +778,7 @@ local function mountKaitunOverlay()
     titleLbl.TextXAlignment = Enum.TextXAlignment.Left
     titleLbl.TextTruncate = Enum.TextTruncate.AtEnd
     titleLbl.Text = "APL v9.4.5 | Booting..."
-    titleLbl.ZIndex = 7
+    titleLbl.ZIndex = 22
     titleLbl.Parent = header
 
     local function makeHeaderBtn(text, offsetX, width)
@@ -776,7 +791,7 @@ local function mountKaitunOverlay()
         btn.Font = Enum.Font.GothamBold
         btn.TextSize = 11
         btn.Text = text
-        btn.ZIndex = 7
+        btn.ZIndex = 22
         btn.Parent = header
         return btn
     end
@@ -793,7 +808,7 @@ local function mountKaitunOverlay()
     bodyFrame.ScrollBarThickness = 2
     bodyFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
     bodyFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
-    bodyFrame.ZIndex = 6
+    bodyFrame.ZIndex = 21
     bodyFrame.Parent = root
 
     local statsLbl = Instance.new("TextLabel")
@@ -806,7 +821,7 @@ local function mountKaitunOverlay()
     statsLbl.TextXAlignment = Enum.TextXAlignment.Left
     statsLbl.TextYAlignment = Enum.TextYAlignment.Top
     statsLbl.TextWrapped = true
-    statsLbl.ZIndex = 7
+    statsLbl.ZIndex = 22
     statsLbl.Parent = bodyFrame
 
     local bottomBar = Instance.new("ScrollingFrame")
@@ -818,7 +833,7 @@ local function mountKaitunOverlay()
     bottomBar.ScrollingDirection = Enum.ScrollingDirection.X
     bottomBar.AutomaticCanvasSize = Enum.AutomaticSize.X
     bottomBar.CanvasSize = UDim2.new(0, 0, 0, 0)
-    bottomBar.ZIndex = 6
+    bottomBar.ZIndex = 21
     bottomBar.Parent = root
 
     local layout = Instance.new("UIListLayout")
@@ -836,7 +851,7 @@ local function mountKaitunOverlay()
         b.Font = Enum.Font.GothamBold
         b.TextSize = 10
         b.Text = label
-        b.ZIndex = 7
+        b.ZIndex = 22
         b.Parent = bottomBar
         return b
     end
@@ -852,7 +867,6 @@ local function mountKaitunOverlay()
     local rollBtn     = makeActionBtn("ROLL", 50)
     local rstBtn      = makeActionBtn("RST", 44)
 
-    -- Draggable minimized pill
     local miniPill = Instance.new("TextButton")
     miniPill.Visible = false
     miniPill.Size = UDim2.new(0, 176, 0, 30)
@@ -863,7 +877,7 @@ local function mountKaitunOverlay()
     miniPill.Font = Enum.Font.GothamBold
     miniPill.TextSize = 11
     miniPill.Text = "APL 9.4.5 (Drag/Tap)"
-    miniPill.ZIndex = 10
+    miniPill.ZIndex = 30
     miniPill.Parent = sg
 
     local miniCorner = Instance.new("UICorner")
@@ -1001,6 +1015,7 @@ local function mountKaitunOverlay()
     end
 
     OverlayApi.Destroy = function()
+        setGameGuisHidden(false)
         if BlackoutGui and BlackoutGui.Parent then BlackoutGui:Destroy() end
         if sg and sg.Parent then sg:Destroy() end
     end
