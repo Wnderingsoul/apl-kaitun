@@ -1,6 +1,6 @@
 -- ==========================================================================
 -- ANIME PIXEL LEGENDS - RAID-ONLY KAITUN (v9.4.5: CONSOLIDATED + OVERLAY)
--- PlayerGui-first KaitunOverlay • KaitunBlackout • Gear + Raid hooks
+-- PlayerGui-first KaitunOverlay • KaitunBlackout • AutoRaid + Gear + Hooks
 -- ==========================================================================
 
 getgenv().KaitunConfig = getgenv().KaitunConfig or {
@@ -35,6 +35,8 @@ getgenv().KaitunConfig = getgenv().KaitunConfig or {
             },
         },
         StartDiff = 1,
+        AutoStartRaid = true,
+        AutoStartInterval = 8,
         TransferToHigherDiff = true,
         AutoEnableRaidFight = true,
         FailCooldownSeconds = 3600,
@@ -92,6 +94,9 @@ getgenv().KaitunConfig = getgenv().KaitunConfig or {
 }
 
 local Config = getgenv().KaitunConfig
+Config.Raid.AutoStartRaid = (Config.Raid.AutoStartRaid ~= false)
+Config.Raid.AutoStartInterval = tonumber(Config.Raid.AutoStartInterval) or 8
+
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
@@ -103,11 +108,13 @@ local LocalPlayer = Players.LocalPlayer
 local State = getgenv().KaitunState or {
     Running = true,
     Paused = false,
+    AutoStartRaid = Config.Raid.AutoStartRaid,
     CurrentMode = "RaidIdle",
     ActiveRaidBoss = Config.Raid.BossId,
     ActiveRaidDiff = Config.Raid.StartDiff,
     RaidRetryAt = 0,
     RaidProbeRetryAt = 0,
+    LastAutoRaidAt = 0,
     LastGearMaintAt = 0,
     LastStatusLogAt = 0,
 
@@ -133,6 +140,9 @@ local State = getgenv().KaitunState or {
     MatchedLimitedTab = "LimitedPage",
 }
 State.Running = true
+if State.AutoStartRaid == nil then
+    State.AutoStartRaid = Config.Raid.AutoStartRaid
+end
 getgenv().KaitunState = State
 
 local RemotesRoot = ReplicatedStorage:FindFirstChild("Remotes") or ReplicatedStorage:WaitForChild("Remotes", 15)
@@ -831,15 +841,16 @@ local function mountKaitunOverlay()
         return b
     end
 
-    local bossBtn  = makeActionBtn("BOSS", 52)
-    local diffBtn  = makeActionBtn("D" .. tostring(Config.Raid.StartDiff or 1), 38)
-    local focusBtn = makeActionBtn("LIM-MR", 58)
-    local batchBtn = makeActionBtn("x" .. tostring(Config.Summon.BatchSize or 50), 42)
-    local sumBtn   = makeActionBtn("SUM: ON", 64)
-    local d3Btn    = makeActionBtn("3D: ON", 74)
-    local dropsBtn = makeActionBtn("DROPS", 56)
-    local rollBtn  = makeActionBtn("ROLL", 50)
-    local rstBtn   = makeActionBtn("RST", 44)
+    local bossBtn     = makeActionBtn("BOSS", 52)
+    local diffBtn     = makeActionBtn("D" .. tostring(Config.Raid.StartDiff or 1), 38)
+    local autoRaidBtn = makeActionBtn(State.AutoStartRaid and "RAID: ON" or "RAID: OFF", 76)
+    local focusBtn    = makeActionBtn("LIM-MR", 58)
+    local batchBtn    = makeActionBtn("x" .. tostring(Config.Summon.BatchSize or 50), 42)
+    local sumBtn      = makeActionBtn("SUM: ON", 64)
+    local d3Btn       = makeActionBtn("3D: ON", 74)
+    local dropsBtn    = makeActionBtn("DROPS", 56)
+    local rollBtn     = makeActionBtn("ROLL", 50)
+    local rstBtn      = makeActionBtn("RST", 44)
 
     -- Draggable minimized pill
     local miniPill = Instance.new("TextButton")
@@ -904,6 +915,17 @@ local function mountKaitunOverlay()
         State.RaidProbeRetryAt = 0
         task.spawn(Hooks.StartRaid, State.ActiveRaidBoss, State.ActiveRaidDiff)
     end)
+    autoRaidBtn.MouseButton1Click:Connect(function()
+        local nextVal = not (State.AutoStartRaid ~= false)
+        State.AutoStartRaid = nextVal
+        Config.Raid.AutoStartRaid = nextVal
+        autoRaidBtn.Text = nextVal and "RAID: ON" or "RAID: OFF"
+        if nextVal and not State.Paused then
+            State.RaidProbeRetryAt = 0
+            State.LastAutoRaidAt = os.clock()
+            task.spawn(Hooks.StartRaid, State.ActiveRaidBoss, State.ActiveRaidDiff)
+        end
+    end)
     focusBtn.MouseButton1Click:Connect(function()
         if Config.Summon.LimitedFocus == "MASK_REAPERS" then
             Config.Summon.LimitedFocus = "FEATURED"
@@ -951,10 +973,12 @@ local function mountKaitunOverlay()
         local retryRem = math.max(0, math.ceil((State.RaidRetryAt or 0) - os.clock()))
         local gemText = type(liveGems) == "number" and tostring(liveGems) or "N/A"
         local drops = (Config.Raid.BossDrops and Config.Raid.BossDrops[bossId]) or {}
+        local autoRaidOn = (State.AutoStartRaid ~= false)
 
         titleLbl.Text = string.format("APL v9.4.5 | %s | Gems:%s", tostring(bossLabel), gemText)
         pauseBtn.Text = State.Paused and "RESUME" or "PAUSE"
         diffBtn.Text = "D" .. tostring(diff)
+        autoRaidBtn.Text = autoRaidOn and "RAID: ON" or "RAID: OFF"
         batchBtn.Text = "x" .. tostring(Config.Summon.BatchSize or 50)
         sumBtn.Text = (Config.Summon.AutoSummon ~= false) and "SUM: ON" or "SUM: OFF"
         d3Btn.Text = d3Label
@@ -962,10 +986,11 @@ local function mountKaitunOverlay()
         statsLbl.Text = table.concat({
             string.format("Lv: %s | Power: %s | Mode: %s", tostring(lv), tostring(power), tostring(State.CurrentMode)),
             string.format("Boss: %s (%s) | Diff: %s (Rec %s)", tostring(bossLabel), tostring(bossId), tostring(meta.name), tostring(meta.recPower)),
+            string.format("AutoRaid: %s (%.0fs) | Retry: %ds", autoRaidOn and "ON" or "OFF", tonumber(Config.Raid.AutoStartInterval) or 8, retryRem),
             string.format("Focus: %s (x%s) | Tab: %s", tostring(Config.Summon.LimitedFocus), tostring(Config.Summon.BatchSize), tostring(State.MatchedLimitedTab)),
             string.format("Gems: %s%s | Spent: %s", gemText, LiveGem.BoundObj and " [LOCKED]" or "", tostring(State.GemsSpent or 0)),
             string.format("Secrets: %s | Divines: %s", tostring(State.Secrets or 0), tostring(State.Divines or 0)),
-            string.format("Bosses Defeated: %s | Retry: %ds", tostring(State.BossesDefeated or 0), retryRem),
+            string.format("Bosses Defeated: %s", tostring(State.BossesDefeated or 0)),
             string.format("Last Clear: %s", tostring(State.LastDefeatText or "None yet")),
             string.format("Breakdown: %s", formatDefeatedBreakdown()),
             showDrops and ("Drops: " .. table.concat(drops, ", ")) or ("Drops (" .. tostring(#drops) .. " items) -> tap DROPS"),
@@ -996,8 +1021,22 @@ task.spawn(function()
             if type(g) == "number" then syncGemDelta(g) end
             if callHook("IsRaidClearedVisible") then
                 recordBossDefeated(State.ActiveRaidBoss, State.ActiveRaidDiff)
+                State.RaidProbeRetryAt = 0
+                State.RaidRetryAt = 0
+                setMode("RaidIdle")
             end
             callHook("EnsureAutoRaid")
+
+            local autoRaidOn = (State.AutoStartRaid ~= false)
+            local raidInterval = tonumber(Config.Raid.AutoStartInterval) or 8
+            if autoRaidOn
+                and State.CurrentMode ~= "Raid"
+                and os.clock() >= (State.RaidRetryAt or 0)
+                and (os.clock() - (State.LastAutoRaidAt or 0)) >= raidInterval
+            then
+                State.LastAutoRaidAt = os.clock()
+                callHook("StartRaid", State.ActiveRaidBoss, State.ActiveRaidDiff)
+            end
 
             local gearInterval = (Config.Gear and Config.Gear.GearMaintInterval) or 15
             if (os.clock() - (State.LastGearMaintAt or 0)) >= gearInterval then
