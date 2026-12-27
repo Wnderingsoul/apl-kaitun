@@ -1,18 +1,59 @@
 -- ==========================================================================
--- KAITUN OVERLAY UI (v9.4.2 Telemetry Panel Port for v9.4.5)
+-- KAITUN OVERLAY UI (v9.4.2 Telemetry Panel Port for v9.4.5 - Hardened)
 -- ==========================================================================
+local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+
+local env = (getgenv and getgenv()) or _G
+local LocalPlayer = LocalPlayer or Players.LocalPlayer
+local Config = Config or env.KaitunConfig or {
+    Raid = { BossId = "raid_gun", BossList = { "raid_gun", "rb_golem", "rb_owl" }, BossLabels = {}, BossDrops = {}, StartDiff = 1 },
+    Summon = { BatchSize = 50, LimitedFocus = "MASK_REAPERS", AutoSummon = true },
+    Render = { Disable3DRendering = false },
+    UI = { ShowStatsOverlay = true, GemLabelPath = "RollBrawl.HUD.Gems.BlueGems.Label" },
+}
+env.KaitunConfig = Config
+
+local State = State or env.KaitunState or {
+    Running = true,
+    Paused = false,
+    CurrentMode = "RaidIdle",
+    ActiveRaidBoss = Config.Raid.BossId or "raid_gun",
+    ActiveRaidDiff = Config.Raid.StartDiff or 1,
+    RaidRetryAt = 0,
+    RaidProbeRetryAt = 0,
+    Gems = nil,
+    GemsSpent = 0,
+    Secrets = 0,
+    Divines = 0,
+    BossesDefeated = 0,
+    DefeatedByBoss = {},
+    LastDefeatText = "None yet",
+    SummonSuccesses = 0,
+    SummonAttempts = 0,
+    LastSummonStatus = "Idle",
+    MatchedLimitedTab = "LimitedPage",
+}
+env.KaitunState = State
 
 local OverlayApi = {
     Refresh = function() end,
     Destroy = function() end,
 }
 
+local function resolveUiParent()
+    if gethui then
+        local ok, h = pcall(gethui)
+        if ok and h then return h end
+    end
+    return LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+end
+
 local function mountKaitunOverlay()
-    local parent = (gethui and (pcall(gethui) and gethui())) or (LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui"))
+    local parent = resolveUiParent()
     if not parent then return end
 
-    for _, containerName in ipairs({ "OverlayHUDGui", "KaitunRenderBackdrop", "AplHud", "AplToast", "KaitunOverlay" }) do
+    for _, containerName in ipairs({ "OverlayHUDGui", "KaitunRenderBackdrop", "AplHud", "AplToast", "KaitunOverlay", "KaitunOverlayErr" }) do
         local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
         if pg and pg:FindFirstChild(containerName) then
             pcall(function() pg[containerName]:Destroy() end)
@@ -193,6 +234,7 @@ local function mountKaitunOverlay()
     end
 
     uisBtn.MouseButton1Click:Connect(function()
+        Config.UI = Config.UI or {}
         Config.UI.ShowStatsOverlay = not (Config.UI.ShowStatsOverlay ~= false)
         bodyFrame.Visible = Config.UI.ShowStatsOverlay ~= false
     end)
@@ -274,17 +316,18 @@ local function mountKaitunOverlay()
 
     OverlayApi.Refresh = function()
         if not sg or not sg.Parent then return end
-        local bossId = State.ActiveRaidBoss or Config.Raid.BossId
+        local bossId = State.ActiveRaidBoss or Config.Raid.BossId or "raid_gun"
         local bossLabel = (Config.Raid.BossLabels and Config.Raid.BossLabels[bossId]) or bossId
         local diff = tonumber(State.ActiveRaidDiff) or 1
-        local meta = getDiffMeta and getDiffMeta(bossId, diff) or { name = "NORMAL", recPower = 30000 }
-        local liveGems = (callHook and callHook("GetGems")) or State.Gems
-        local power = (callHook and callHook("GetTeamPower")) or 0
-        local lv = LocalPlayer:GetAttribute("Level") or LocalPlayer:GetAttribute("Lv") or "?"
+        local meta = (type(getDiffMeta) == "function" and getDiffMeta(bossId, diff)) or { name = "NORMAL", recPower = 30000 }
+        local liveGems = (type(callHook) == "function" and callHook("GetGems")) or State.Gems
+        local power = (type(callHook) == "function" and callHook("GetTeamPower")) or 0
+        local lv = LocalPlayer and (LocalPlayer:GetAttribute("Level") or LocalPlayer:GetAttribute("Lv")) or "?"
         local retryRem = math.max(0, math.ceil((State.RaidRetryAt or 0) - os.clock()))
         local gemText = type(liveGems) == "number" and tostring(liveGems) or "N/A"
         local lockTag = (LiveGem and LiveGem.BoundObj) and " [LOCKED]" or ""
         local drops = (Config.Raid.BossDrops and Config.Raid.BossDrops[bossId]) or {}
+        local breakdownText = (type(formatDefeatedBreakdown) == "function" and formatDefeatedBreakdown()) or "none"
 
         titleLbl.Text = string.format("APL v9.4.5 | %s | Gems:%s", tostring(bossLabel), gemText)
         pauseBtn.Text = State.Paused and "RESUME" or "PAUSE"
@@ -300,7 +343,7 @@ local function mountKaitunOverlay()
             string.format("Secrets: %s | Divines: %s", tostring(State.Secrets or 0), tostring(State.Divines or 0)),
             string.format("Bosses Defeated: %s | Retry: %ds", tostring(State.BossesDefeated or 0), retryRem),
             string.format("Last Clear: %s", tostring(State.LastDefeatText or "None yet")),
-            string.format("Breakdown: %s", formatDefeatedBreakdown and formatDefeatedBreakdown() or "none"),
+            string.format("Breakdown: %s", breakdownText),
             showDrops and ("Drops: " .. table.concat(drops, ", ")) or ("Drops (" .. tostring(#drops) .. " items) -> tap DROPS"),
             string.format("Summon: %s (%d/%d)", tostring(State.LastSummonStatus), State.SummonSuccesses or 0, State.SummonAttempts or 0),
             string.format("GemPath: %s", tostring(Config.UI and Config.UI.GemLabelPath or "RollBrawl.HUD.Gems.BlueGems.Label")),
@@ -315,11 +358,41 @@ local function mountKaitunOverlay()
     OverlayApi.Refresh()
 end
 
-mountKaitunOverlay()
+local function safeMountOverlay()
+    local ok, err = pcall(mountKaitunOverlay)
+    if not ok then
+        warn("[KaitunOverlay] mount failed:", tostring(err))
+        local parent = resolveUiParent()
+        if parent then
+            local errGui = Instance.new("ScreenGui")
+            errGui.Name = "KaitunOverlayErr"
+            errGui.ResetOnSpawn = false
+            errGui.DisplayOrder = 10001
+            errGui.Parent = parent
+
+            local lbl = Instance.new("TextLabel")
+            lbl.Size = UDim2.new(0, 420, 0, 32)
+            lbl.Position = UDim2.new(0.5, -210, 0, 8)
+            lbl.BackgroundColor3 = Color3.fromRGB(127, 29, 29)
+            lbl.TextColor3 = Color3.fromRGB(254, 226, 226)
+            lbl.Font = Enum.Font.Code
+            lbl.TextSize = 12
+            lbl.TextWrapped = true
+            lbl.Text = "UI ERR: " .. tostring(err)
+            lbl.Parent = errGui
+        end
+    end
+end
+
+safeMountOverlay()
 
 task.spawn(function()
-    while State.Running do
-        OverlayApi.Refresh()
+    while State and State.Running do
+        pcall(function()
+            if OverlayApi and OverlayApi.Refresh then
+                OverlayApi.Refresh()
+            end
+        end)
         task.wait(1)
     end
 end)
