@@ -481,11 +481,27 @@ local function mountKaitunOverlay()
         end
     end
 
+    -- Clear any stray full-screen veil frames that could cause the washed-out fog
+    for _, container in ipairs({ LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui"), resolveUiParent() }) do
+        if container then
+            for _, gui in ipairs(container:GetChildren()) do
+                if gui:IsA("ScreenGui") and gui.Name ~= "KaitunOverlay" then
+                    for _, child in ipairs(gui:GetDescendants()) do
+                        if child:IsA("Frame") and child.Size == UDim2.new(1, 0, 1, 0) and child.BackgroundTransparency < 0.95 then
+                            pcall(function() child.Visible = false end)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
     local sg = Instance.new("ScreenGui")
     sg.Name = "KaitunOverlay"
     sg.ResetOnSpawn = false
     sg.DisplayOrder = 10000
     sg.IgnoreGuiInset = true
+    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
     sg.Parent = parent
 
     local backdrop = Instance.new("Frame")
@@ -493,34 +509,39 @@ local function mountKaitunOverlay()
     backdrop.Visible = false
     backdrop.Size = UDim2.new(1, 0, 1, 0)
     backdrop.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    backdrop.BackgroundTransparency = 0
     backdrop.BorderSizePixel = 0
-    backdrop.ZIndex = 0
+    backdrop.ZIndex = 1
     backdrop.Parent = sg
 
     local root = Instance.new("Frame")
     root.Name = "Root"
     root.Size = UDim2.new(1, 0, 1, 0)
     root.BackgroundColor3 = Color3.fromRGB(10, 14, 22)
-    root.BackgroundTransparency = 0.04
+    root.BackgroundTransparency = 0
     root.BorderSizePixel = 0
-    root.ZIndex = 2
+    root.ZIndex = 5
     root.Parent = sg
 
     local header = Instance.new("Frame")
     header.Size = UDim2.new(1, 0, 0, 44)
     header.BackgroundColor3 = Color3.fromRGB(24, 30, 42)
+    header.BackgroundTransparency = 0
     header.BorderSizePixel = 0
+    header.ZIndex = 6
     header.Parent = root
 
     local titleLbl = Instance.new("TextLabel")
     titleLbl.Size = UDim2.new(1, -290, 1, 0)
     titleLbl.Position = UDim2.new(0, 16, 0, 0)
     titleLbl.BackgroundTransparency = 1
+    titleLbl.TextTransparency = 0
     titleLbl.TextColor3 = Color3.fromRGB(241, 245, 249)
     titleLbl.Font = Enum.Font.GothamBold
     titleLbl.TextSize = 15
     titleLbl.TextXAlignment = Enum.TextXAlignment.Left
     titleLbl.Text = "APL v9.4.5 | Booting..."
+    titleLbl.ZIndex = 7
     titleLbl.Parent = header
 
     local function makeHeaderBtn(text, offsetX, width)
@@ -528,11 +549,14 @@ local function mountKaitunOverlay()
         btn.Size = UDim2.new(0, width, 0, 32)
         btn.Position = UDim2.new(1, offsetX, 0.5, -16)
         btn.BackgroundColor3 = Color3.fromRGB(51, 65, 85)
+        btn.BackgroundTransparency = 0
         btn.BorderSizePixel = 0
+        btn.TextTransparency = 0
         btn.TextColor3 = Color3.fromRGB(248, 250, 252)
         btn.Font = Enum.Font.GothamBold
         btn.TextSize = 12
         btn.Text = text
+        btn.ZIndex = 7
         btn.Parent = header
         return btn
     end
@@ -545,17 +569,20 @@ local function mountKaitunOverlay()
     bodyFrame.Size = UDim2.new(1, -32, 1, -124)
     bodyFrame.Position = UDim2.new(0, 16, 0, 56)
     bodyFrame.BackgroundTransparency = 1
+    bodyFrame.ZIndex = 6
     bodyFrame.Parent = root
 
     local statsLbl = Instance.new("TextLabel")
     statsLbl.Size = UDim2.new(1, 0, 1, 0)
     statsLbl.BackgroundTransparency = 1
+    statsLbl.TextTransparency = 0
     statsLbl.TextColor3 = Color3.fromRGB(226, 232, 240)
     statsLbl.Font = Enum.Font.Code
     statsLbl.TextSize = 15
     statsLbl.TextXAlignment = Enum.TextXAlignment.Left
     statsLbl.TextYAlignment = Enum.TextYAlignment.Top
     statsLbl.TextWrapped = true
+    statsLbl.ZIndex = 7
     statsLbl.Parent = bodyFrame
 
     local bottomBar = Instance.new("ScrollingFrame")
@@ -567,6 +594,7 @@ local function mountKaitunOverlay()
     bottomBar.ScrollingDirection = Enum.ScrollingDirection.X
     bottomBar.AutomaticCanvasSize = Enum.AutomaticSize.X
     bottomBar.CanvasSize = UDim2.new(0, 0, 0, 0)
+    bottomBar.ZIndex = 6
     bottomBar.Parent = root
 
     local layout = Instance.new("UIListLayout")
@@ -579,11 +607,14 @@ local function mountKaitunOverlay()
         local b = Instance.new("TextButton")
         b.Size = UDim2.new(0, w or 72, 0, 38)
         b.BackgroundColor3 = Color3.fromRGB(30, 41, 59)
+        b.BackgroundTransparency = 0
         b.BorderSizePixel = 0
+        b.TextTransparency = 0
         b.TextColor3 = Color3.fromRGB(241, 245, 249)
         b.Font = Enum.Font.GothamBold
         b.TextSize = 11
         b.Text = label
+        b.ZIndex = 7
         b.Parent = bottomBar
         return b
     end
@@ -593,7 +624,8 @@ local function mountKaitunOverlay()
     local focusBtn = makeActionBtn("LIM-MR", 74)
     local batchBtn = makeActionBtn("x" .. tostring(Config.Summon.BatchSize or 50), 54)
     local sumBtn   = makeActionBtn("SUM: ON", 82)
-    local d3Btn    = makeActionBtn("3D: ON", 92)
+    local d3Btn    = makeActionBtn("3D: ON", 84)
+    local bgBtn    = makeActionBtn("BG: OFF", 76)
     local dropsBtn = makeActionBtn("DROPS", 74)
     local rollBtn  = makeActionBtn("ROLL", 66)
     local rstBtn   = makeActionBtn("RST", 58)
@@ -603,27 +635,35 @@ local function mountKaitunOverlay()
     miniPill.Size = UDim2.new(0, 260, 0, 32)
     miniPill.Position = UDim2.new(0.5, -130, 0, 8)
     miniPill.BackgroundColor3 = Color3.fromRGB(24, 30, 42)
+    miniPill.BackgroundTransparency = 0
     miniPill.BorderSizePixel = 0
+    miniPill.TextTransparency = 0
     miniPill.TextColor3 = Color3.fromRGB(241, 245, 249)
     miniPill.Font = Enum.Font.GothamBold
     miniPill.TextSize = 12
     miniPill.Text = "APL v9.4.5 (Tap to Expand)"
-    miniPill.ZIndex = 3
+    miniPill.ZIndex = 10
     miniPill.Parent = sg
 
     local showDrops = false
+    local bgCover = false
     local d3Label = "3D: ON"
+
+    local function syncBackdrop()
+        -- Only show the black cover when minimized with BG enabled so it never fogs the overlay
+        backdrop.Visible = (not root.Visible) and bgCover
+        bgBtn.Text = bgCover and "BG: ON" or "BG: OFF"
+    end
 
     local function apply3dToggle()
         local disable3d = Config.Render.Disable3DRendering == true
         local ok = pcall(function() RunService:Set3dRenderingEnabled(not disable3d) end)
-        backdrop.Visible = disable3d and not ok
         if not disable3d then
             d3Label = "3D: ON"
         elseif ok then
             d3Label = "3D: OFF"
         else
-            d3Label = "3D: OFF(BG)"
+            d3Label = "3D: OFF(ERR)"
         end
         d3Btn.Text = d3Label
     end
@@ -635,10 +675,12 @@ local function mountKaitunOverlay()
     minBtn.MouseButton1Click:Connect(function()
         root.Visible = false
         miniPill.Visible = true
+        syncBackdrop()
     end)
     miniPill.MouseButton1Click:Connect(function()
         root.Visible = true
         miniPill.Visible = false
+        syncBackdrop()
     end)
     pauseBtn.MouseButton1Click:Connect(function()
         State.Paused = not State.Paused
@@ -686,6 +728,10 @@ local function mountKaitunOverlay()
         Config.Render.Disable3DRendering = not (Config.Render.Disable3DRendering == true)
         apply3dToggle()
     end)
+    bgBtn.MouseButton1Click:Connect(function()
+        bgCover = not bgCover
+        syncBackdrop()
+    end)
     dropsBtn.MouseButton1Click:Connect(function() showDrops = not showDrops end)
     rollBtn.MouseButton1Click:Connect(function() task.spawn(Hooks.SummonBatch) end)
     rstBtn.MouseButton1Click:Connect(function()
@@ -713,6 +759,7 @@ local function mountKaitunOverlay()
         batchBtn.Text = "x" .. tostring(Config.Summon.BatchSize or 50)
         sumBtn.Text = (Config.Summon.AutoSummon ~= false) and "SUM: ON" or "SUM: OFF"
         d3Btn.Text = d3Label
+        bgBtn.Text = bgCover and "BG: ON" or "BG: OFF"
 
         statsLbl.Text = table.concat({
             string.format("Lv: %s | Power: %s | Mode: %s", tostring(lv), tostring(power), tostring(State.CurrentMode)),
@@ -730,6 +777,7 @@ local function mountKaitunOverlay()
     end
 
     OverlayApi.Destroy = function() if sg and sg.Parent then sg:Destroy() end end
+    syncBackdrop()
     OverlayApi.Refresh()
 end
 
