@@ -1,889 +1,325 @@
 -- ==========================================================================
--- ANIME PIXEL LEGENDS - RAID-ONLY KAITUN (v9.4.5: MINIMAL HUD + LOGS)
--- Dual-parent AplHud • Explicit console diagnostics • Webhook/Gear/Raid
+-- KAITUN OVERLAY UI (v9.4.2 Telemetry Panel Port for v9.4.5)
 -- ==========================================================================
+local RunService = game:GetService("RunService")
 
-getgenv().KaitunConfig = getgenv().KaitunConfig or {
-    Raid = {
-        BossId = "raid_gun",
-        BossList = { "raid_gun", "rb_golem", "rb_owl" },
-        BossLabels = {
-            raid_gun = "Arsenal Horror",
-            rb_golem = "Siege Golem",
-            rb_owl   = "Owl Empress",
-        },
-        BossDrops = {
-            raid_gun = { "eq_rd_gun", "eq_rd_maw", "pet_hound", "md_crimsonhound", "sp_crimsonhound" },
-            rb_golem = { "eq_gl_shroud", "eq_gl_tome" },
-            rb_owl   = { "eq_tw_scythe", "eq_ew_scythe", "pet_twintail", "crest_twin" },
-        },
-        BossDifficulties = {
-            raid_gun = {
-                [1] = { name = "NORMAL",    lv = 60,  recPower = 30000,  gems = 200,  xp = "2 MEDIUM", stones = 1 },
-                [2] = { name = "NIGHTMARE", lv = 93,  recPower = 69000,  gems = 600,  xp = "2 LARGE",  stones = 2 },
-                [3] = { name = "ABYSS",     lv = 107, recPower = 135000, gems = 1500, xp = "4 LARGE",  stones = 3 },
-            },
-            rb_golem = {
-                [1] = { name = "NORMAL",    lv = 60,  recPower = 37000,  gems = 200,  xp = "2 MEDIUM", stones = 1 },
-                [2] = { name = "NIGHTMARE", lv = 93,  recPower = 86000,  gems = 600,  xp = "2 LARGE",  stones = 2 },
-                [3] = { name = "ABYSS",     lv = 107, recPower = 168000, gems = 1500, xp = "4 LARGE",  stones = 3 },
-            },
-            rb_owl = {
-                [1] = { name = "NORMAL",    lv = 60,  recPower = 57000,  gems = 200,  xp = "2 MEDIUM", stones = 1 },
-                [2] = { name = "NIGHTMARE", lv = 93,  recPower = 132000, gems = 600,  xp = "2 LARGE",  stones = 2 },
-                [3] = { name = "ABYSS",     lv = 107, recPower = 258000, gems = 1500, xp = "4 LARGE",  stones = 3 },
-            },
-        },
-        StartDiff = 1,
-        TransferToHigherDiff = true,
-        AutoEnableRaidFight = true,
-        FailCooldownSeconds = 3600,
-    },
-    Summon = {
-        AutoSummon = true,
-        AutoOpenBanner = true,
-        AutoSummonTick = 1.5,
-        BannerPage = "LimitedPage",
-        LimitedFocus = "MASK_REAPERS",
-        TargetKeywords = { "mask", "reaper", "reapers", "scythemaster" },
-        BatchSize = 50,
-        ForceBatchOnUnlock = 50,
-        MinGemsToSummon = 1000000,
-        WaitForGemTarget = true,
-        StopOnlyWhenCantAffordBatch = true,
-        SummonInterval = 8,
-        SkipAnimation = true,
-        MaxSkipWaitSeconds = 6,
-        StallTimeoutSeconds = 3,
-        SkipButtonPath = "",
-        AutoSellPets = true,
-        SellMaxRarity = "Legendary",
-        EstimateSpentWhenNoHudGems = false,
-        BatchGemCost = { [1] = 1000, [10] = 10000, [50] = 50000 },
-    },
-    Gear = {
-        SalvageMaxRarity = "Mythic",
-        AutoEquipBestGear = true,
-        AutoUpgradeGearToPlus5 = true,
-        MaxGearUpgradeLevel = 5,
-        GearMaintInterval = 15,
-    },
-    Render = {
-        Disable3DRendering = false,
-        BlankVoid = false,
-        DisableAnimations = true,
-    },
-    Reconnect = {
-        AutoReconnect = true,
-        AutoExecute = true,
-        ScriptUrl = "",
-    },
-    Webhook = {
-        Enabled = true,
-        Url = "",
-        CooldownSec = 10,
-        BossMilestoneEvery = 25,
-    },
-    UI = {
-        ShowStatsOverlay = false,
-        GemLabelPath = "RollBrawl.HUD.Gems.BlueGems.Label",
-        LockGemPath = true,
-    },
+local OverlayApi = {
+    Refresh = function() end,
+    Destroy = function() end,
 }
 
-local Config = getgenv().KaitunConfig
-local Players = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local HttpService = game:GetService("HttpService")
-local VirtualInputManager = pcall(function() return game:GetService("VirtualInputManager") end) and game:GetService("VirtualInputManager") or nil
-local LocalPlayer = Players.LocalPlayer
+local function mountKaitunOverlay()
+    local parent = (gethui and (pcall(gethui) and gethui())) or (LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui"))
+    if not parent then return end
 
-print("[Kaitun] v9.4.5 minimal HUD boot starting...")
-
-local HudApi = { SetStatus = function() end }
-
-local function mountMinimalHud()
-    local parents = {}
-    local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
-    if pg then table.insert(parents, pg) end
-    if gethui then
-        local ok, h = pcall(gethui)
-        if ok and h then table.insert(parents, h) end
-    end
-    if #parents == 0 then return end
-
-    for _, parent in ipairs(parents) do
-        for _, name in ipairs({ "OverlayHUDGui", "KaitunRenderBackdrop", "AplHud", "AplToast", "DeltaProbe", "LoopCheck" }) do
-            local old = parent:FindFirstChild(name)
-            if old then pcall(function() old:Destroy() end) end
+    for _, containerName in ipairs({ "OverlayHUDGui", "KaitunRenderBackdrop", "AplHud", "AplToast", "KaitunOverlay" }) do
+        local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+        if pg and pg:FindFirstChild(containerName) then
+            pcall(function() pg[containerName]:Destroy() end)
+        end
+        if gethui then
+            local ok, h = pcall(gethui)
+            if ok and h and h:FindFirstChild(containerName) then
+                pcall(function() h[containerName]:Destroy() end)
+            end
         end
     end
 
     local sg = Instance.new("ScreenGui")
-    sg.Name = "AplHud"
+    sg.Name = "KaitunOverlay"
     sg.ResetOnSpawn = false
-    sg.DisplayOrder = 9999
-    sg.Parent = parents[1]
+    sg.DisplayOrder = 10000
+    sg.IgnoreGuiInset = true
+    sg.Parent = parent
 
-    local bar = Instance.new("Frame")
-    bar.Size = UDim2.new(0, 300, 0, 28)
-    bar.Position = UDim2.new(0.5, -150, 0, 6)
-    bar.BackgroundColor3 = Color3.fromRGB(15, 23, 42)
-    bar.BorderSizePixel = 0
-    bar.Parent = sg
+    local root = Instance.new("Frame")
+    root.Name = "Root"
+    root.Size = UDim2.new(1, 0, 1, 0)
+    root.BackgroundColor3 = Color3.fromRGB(10, 14, 22)
+    root.BackgroundTransparency = 0.04
+    root.BorderSizePixel = 0
+    root.Parent = sg
 
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 6)
-    corner.Parent = bar
+    -- Top Header Bar
+    local header = Instance.new("Frame")
+    header.Name = "Header"
+    header.Size = UDim2.new(1, 0, 0, 44)
+    header.BackgroundColor3 = Color3.fromRGB(24, 30, 42)
+    header.BorderSizePixel = 0
+    header.Parent = root
 
-    local status = Instance.new("TextLabel")
-    status.Size = UDim2.new(1, -56, 1, 0)
-    status.Position = UDim2.new(0, 10, 0, 0)
-    status.BackgroundTransparency = 1
-    status.TextColor3 = Color3.fromRGB(248, 250, 252)
-    status.TextXAlignment = Enum.TextXAlignment.Left
-    status.TextScaled = true
-    status.Text = "APL: BOOTING..."
-    status.Parent = bar
+    local titleLbl = Instance.new("TextLabel")
+    titleLbl.Size = UDim2.new(1, -290, 1, 0)
+    titleLbl.Position = UDim2.new(0, 16, 0, 0)
+    titleLbl.BackgroundTransparency = 1
+    titleLbl.TextColor3 = Color3.fromRGB(241, 245, 249)
+    titleLbl.Font = Enum.Font.GothamBold
+    titleLbl.TextSize = 15
+    titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+    titleLbl.Text = "APL v9.4.5 | Arsenal Horror | Gems:N/A"
+    titleLbl.Parent = header
 
-    local closeBtn = Instance.new("TextButton")
-    closeBtn.Size = UDim2.new(0, 40, 1, -6)
-    closeBtn.Position = UDim2.new(1, -44, 0, 3)
-    closeBtn.BackgroundColor3 = Color3.fromRGB(51, 65, 85)
-    closeBtn.TextColor3 = Color3.fromRGB(248, 250, 252)
-    closeBtn.TextScaled = true
-    closeBtn.Text = "X"
-    closeBtn.Parent = bar
-
-    local btnCorner = Instance.new("UICorner")
-    btnCorner.CornerRadius = UDim.new(0, 4)
-    btnCorner.Parent = closeBtn
-
-    closeBtn.MouseButton1Click:Connect(function()
-        sg:Destroy()
-    end)
-
-    local shrunk = false
-    HudApi.SetStatus = function(txt)
-        if not sg or not sg.Parent or not status or not status.Parent then return end
-        status.Text = tostring(txt)
-        if not shrunk then
-            shrunk = true
-            task.delay(6, function()
-                if bar and bar.Parent then
-                    bar.Size = UDim2.new(0, 180, 0, 22)
-                    bar.Position = UDim2.new(0.5, -90, 0, 4)
-                end
-            end)
-        end
+    local function makeHeaderBtn(text, offsetX, width, bg)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(0, width, 0, 32)
+        btn.Position = UDim2.new(1, offsetX, 0.5, -16)
+        btn.BackgroundColor3 = bg or Color3.fromRGB(45, 55, 72)
+        btn.BorderSizePixel = 0
+        btn.TextColor3 = Color3.fromRGB(248, 250, 252)
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 12
+        btn.Text = text
+        btn.Parent = header
+        return btn
     end
-end
 
-mountMinimalHud()
+    local uisBtn   = makeHeaderBtn("UIS",   -268, 54, Color3.fromRGB(51, 65, 85))
+    local minBtn   = makeHeaderBtn("-",     -206, 42, Color3.fromRGB(51, 65, 85))
+    local pauseBtn = makeHeaderBtn("PAUSE", -156, 142, Color3.fromRGB(51, 65, 85))
 
-local RemotesRoot = ReplicatedStorage:FindFirstChild("Remotes") or ReplicatedStorage:WaitForChild("Remotes", 15)
-if not RemotesRoot then
-    warn("[Kaitun] ReplicatedStorage.Remotes not found after 15s.")
-    HudApi.SetStatus("APL: NO REMOTES")
-    return
-end
-print("[Kaitun] Remotes ready:", RemotesRoot:GetFullName())
-HudApi.SetStatus("APL: REMOTES OK")
+    -- Telemetry Body
+    local bodyFrame = Instance.new("Frame")
+    bodyFrame.Name = "Body"
+    bodyFrame.Size = UDim2.new(1, -32, 1, -124)
+    bodyFrame.Position = UDim2.new(0, 16, 0, 56)
+    bodyFrame.BackgroundTransparency = 1
+    bodyFrame.Parent = root
 
-local function loadModule(name)
-    local env = (getfenv and getfenv()) or {}
-    if type(env.require) == "function" and script and script.Parent then
-        local child = script.Parent:FindFirstChild(name)
-        if child and child:IsA("ModuleScript") then
-            local ok, mod = pcall(require, child)
-            if ok and type(mod) == "table" then
-                return mod
+    local statsLbl = Instance.new("TextLabel")
+    statsLbl.Size = UDim2.new(1, 0, 1, 0)
+    statsLbl.BackgroundTransparency = 1
+    statsLbl.TextColor3 = Color3.fromRGB(226, 232, 240)
+    statsLbl.Font = Enum.Font.Code
+    statsLbl.TextSize = 15
+    statsLbl.TextXAlignment = Enum.TextXAlignment.Left
+    statsLbl.TextYAlignment = Enum.TextYAlignment.Top
+    statsLbl.TextWrapped = true
+    statsLbl.Parent = bodyFrame
+
+    -- Bottom Action Strip
+    local bottomBar = Instance.new("Frame")
+    bottomBar.Name = "BottomBar"
+    bottomBar.Size = UDim2.new(1, -24, 0, 48)
+    bottomBar.Position = UDim2.new(0, 12, 1, -58)
+    bottomBar.BackgroundTransparency = 1
+    bottomBar.Parent = root
+
+    local layout = Instance.new("UIListLayout")
+    layout.FillDirection = Enum.FillDirection.Horizontal
+    layout.HorizontalAlignment = Enum.HorizontalAlignment.Left
+    layout.VerticalAlignment = Enum.VerticalAlignment.Center
+    layout.Padding = UDim.new(0, 8)
+    layout.Parent = bottomBar
+
+    local function makeActionBtn(label)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(0, 92, 0, 40)
+        b.BackgroundColor3 = Color3.fromRGB(30, 41, 59)
+        b.BorderSizePixel = 0
+        b.TextColor3 = Color3.fromRGB(241, 245, 249)
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 12
+        b.Text = label
+        b.Parent = bottomBar
+        return b
+    end
+
+    local bossBtn  = makeActionBtn("BOSS")
+    local diffBtn  = makeActionBtn("D" .. tostring(Config.Raid.StartDiff or 1))
+    local focusBtn = makeActionBtn("LIM-MR")
+    local batchBtn = makeActionBtn("x" .. tostring(Config.Summon.BatchSize or 50))
+    local sumBtn   = makeActionBtn("SUM: ON")
+    local d3Btn    = makeActionBtn("3D: ON")
+    local dropsBtn = makeActionBtn("DROPS")
+    local rollBtn  = makeActionBtn("ROLL")
+    local rstBtn   = makeActionBtn("RST")
+
+    -- Mini pill when collapsed with "-"
+    local miniPill = Instance.new("TextButton")
+    miniPill.Name = "MiniPill"
+    miniPill.Visible = false
+    miniPill.Size = UDim2.new(0, 260, 0, 32)
+    miniPill.Position = UDim2.new(0.5, -130, 0, 8)
+    miniPill.BackgroundColor3 = Color3.fromRGB(24, 30, 42)
+    miniPill.BorderSizePixel = 0
+    miniPill.TextColor3 = Color3.fromRGB(241, 245, 249)
+    miniPill.Font = Enum.Font.GothamBold
+    miniPill.TextSize = 12
+    miniPill.Text = "APL v9.4.5 (Tap to Expand)"
+    miniPill.Parent = sg
+
+    local showDrops = false
+    local collapsed = false
+
+    local function cycleBoss()
+        local list = Config.Raid.BossList or { "raid_gun", "rb_golem", "rb_owl" }
+        local idx = 1
+        for i, id in ipairs(list) do
+            if id == State.ActiveRaidBoss then
+                idx = (i % #list) + 1
+                break
             end
         end
+        State.ActiveRaidBoss = list[idx]
+        Config.Raid.BossId = State.ActiveRaidBoss
     end
-    return nil
-end
 
-local Webhook = loadModule("webhook") or {
-    FormatMetrics = function(gems, spent, secrets, divines, bosses)
-        return {
-            { name = "Gems", value = tostring(gems or "N/A"), inline = true },
-            { name = "Spent", value = tostring(spent or 0), inline = true },
-            { name = "Bosses", value = tostring(bosses or 0), inline = true },
-            { name = "Secrets", value = tostring(secrets or 0), inline = true },
-            { name = "Divines", value = tostring(divines or 0), inline = true },
-        }
-    end,
-    Send = function(adapter, url, kind, title, description, fields)
-        if type(url) ~= "string" or url == "" then
-            return false, "missing_webhook_url"
-        end
-        local colors = {
-            session_start  = 0x3B82F6,
-            mode_switch    = 0x6366F1,
-            rare_drop      = 0xEC4899,
-            milestone      = 0x10B981,
-            threshold_stop = 0xF59E0B,
-        }
-        local body = {
-            username = "Moon Hub Kaitun",
-            embeds = {{
-                title = title,
-                description = description,
-                color = colors[kind] or 0x64748B,
-                fields = fields or {},
-                footer = { text = "Anime Pixel Legends • v9.4.5" },
-            }},
-        }
-        local okEnc, encoded = pcall(function() return HttpService:JSONEncode(body) end)
-        if not okEnc then return false, "json_encode_failed" end
-        return adapter.postWebhook(url, encoded)
-    end,
-}
-
-local function resolveHttpRequest()
-    local env = (getfenv and getfenv()) or {}
-    for _, name in ipairs({ "http_request", "request" }) do
-        if type(env[name]) == "function" then return env[name] end
+    local function cycleDiff()
+        State.ActiveRaidDiff = (tonumber(State.ActiveRaidDiff) or 1) % 3 + 1
+        Config.Raid.StartDiff = State.ActiveRaidDiff
+        diffBtn.Text = "D" .. tostring(State.ActiveRaidDiff)
     end
-    if type(env.syn) == "table" and type(env.syn.request) == "function" then
-        return env.syn.request
-    end
-    return nil
-end
 
-local Adapter = {
-    postWebhook = function(url, jsonBody)
-        local reqFn = resolveHttpRequest()
-        if reqFn then
-            local ok, res = pcall(function()
-                return reqFn({
-                    Url = url,
-                    Method = "POST",
-                    Headers = { ["Content-Type"] = "application/json" },
-                    Body = jsonBody,
-                })
-            end)
-            if not ok then return false, tostring(res) end
-            local code = (type(res) == "table" and (res.StatusCode or res.Status or 200)) or 200
-            if type(code) == "number" and (code < 200 or code >= 300) then
-                return false, "http_" .. tostring(code)
+    local function cycleBatch()
+        local order = { 1, 10, 50 }
+        local cur = tonumber(Config.Summon.BatchSize) or 50
+        local nextVal = order[1]
+        for i, v in ipairs(order) do
+            if v == cur then
+                nextVal = order[(i % #order) + 1]
+                break
             end
-            return true, nil
         end
-        local okHttp, errHttp = pcall(function()
-            HttpService:PostAsync(url, jsonBody, Enum.HttpContentType.ApplicationJson, false)
+        Config.Summon.BatchSize = nextVal
+        batchBtn.Text = "x" .. tostring(nextVal)
+    end
+
+    local function apply3dToggle()
+        local disable3d = Config.Render and Config.Render.Disable3DRendering
+        pcall(function()
+            RunService:Set3dRenderingEnabled(not disable3d)
         end)
-        if not okHttp then return false, tostring(errHttp) end
-        return true, nil
-    end,
-}
-
-local function getRemote(name)
-    return RemotesRoot:FindFirstChild(name)
-end
-
-local function safeFire(name, ...)
-    local r = getRemote(name)
-    if not r or not r:IsA("RemoteEvent") then return false, "missing_event" end
-    return pcall(r.FireServer, r, ...)
-end
-
-local function fireGuiClick(inst)
-    if not inst then return false end
-    local target = inst
-    if not target:IsA("GuiButton") then
-        target = inst:FindFirstAncestorWhichIsA("GuiButton") or inst.Parent
+        d3Btn.Text = disable3d and "3D: OFF" or "3D: ON"
     end
-    if not target then return false end
-    local fired = false
-    for _, sigName in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
-        local ok, sig = pcall(function() return target[sigName] end)
-        if ok and sig and typeof(sig) == "RBXScriptSignal" and getconnections then
-            local okConn, conns = pcall(getconnections, sig)
-            if okConn and type(conns) == "table" then
-                for _, conn in ipairs(conns) do
-                    if conn.Function then
-                        pcall(conn.Function)
-                        fired = true
-                    end
-                end
-            end
-        end
-    end
-    return fired
-end
 
-local function tapAt(x, y)
-    if not VirtualInputManager then return false end
-    return pcall(function()
-        VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
-        task.wait(0.05)
-        VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+    uisBtn.MouseButton1Click:Connect(function()
+        Config.UI.ShowStatsOverlay = not (Config.UI.ShowStatsOverlay ~= false)
+        bodyFrame.Visible = Config.UI.ShowStatsOverlay ~= false
     end)
-end
 
-local function tapScreenCenter()
-    local cam = workspace.CurrentCamera
-    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
-    return tapAt(math.floor(vp.X * 0.5), math.floor(vp.Y * 0.88))
-end
+    minBtn.MouseButton1Click:Connect(function()
+        collapsed = not collapsed
+        root.Visible = not collapsed
+        miniPill.Visible = collapsed
+    end)
 
-local State = {
-    Running = true,
-    Paused = false,
-    CurrentMode = "RaidIdle",
-    ActiveRaidBoss = Config.Raid.BossId,
-    ActiveRaidDiff = Config.Raid.StartDiff,
-    RaidRetryAt = 0,
-    RaidProbeRetryAt = 0,
-    LastGearMaintAt = 0,
-    LastStatusLogAt = 0,
+    miniPill.MouseButton1Click:Connect(function()
+        collapsed = false
+        root.Visible = true
+        miniPill.Visible = false
+    end)
 
-    Gems = nil,
-    GemsSpent = 0,
-    LastObservedGems = nil,
-    Secrets = 0,
-    Divines = 0,
-    BossesDefeated = 0,
-    DefeatedByBoss = {},
-    LastDefeatText = "None yet",
-    ClearLatch = false,
+    pauseBtn.MouseButton1Click:Connect(function()
+        State.Paused = not State.Paused
+        pauseBtn.Text = State.Paused and "RESUME" or "PAUSE"
+    end)
 
-    GearEquips = 0,
-    GearUpgrades = 0,
-    LastGearStatus = "Idle",
-
-    SummonBusy = false,
-    SummonBusySince = 0,
-    SummonAttempts = 0,
-    SummonSuccesses = 0,
-    LastSummonStatus = "Idle",
-    MatchedLimitedTab = "LimitedPage",
-}
-
-local WebhookTracker = {
-    LastSentByKey = {},
-    GemMilestoneSent = false,
-    BossMilestoneBucket = 0,
-    StopSent = false,
-}
-
-local Hooks
-
-local function callHook(name, ...)
-    local fn = Hooks and Hooks[name]
-    if type(fn) == "function" then
-        return fn(...)
-    end
-    return nil
-end
-
-local function formatDefeatedBreakdown()
-    local parts = {}
-    for id, count in pairs(State.DefeatedByBoss) do
-        table.insert(parts, string.format("%s:%d", id, count))
-    end
-    table.sort(parts)
-    return #parts > 0 and table.concat(parts, ", ") or "none"
-end
-
-local function dispatchWebhook(kind, title, description, fields, dedupeKey, cooldownSec)
-    local wCfg = Config.Webhook
-    if not wCfg or wCfg.Enabled == false then return end
-    local url = wCfg.Url
-    if type(url) ~= "string" or url == "" then return end
-
-    local now = os.clock()
-    local key = dedupeKey or kind
-    local cd = cooldownSec or wCfg.CooldownSec or 10
-    if cd > 0 and (now - (WebhookTracker.LastSentByKey[key] or 0)) < cd then return end
-    WebhookTracker.LastSentByKey[key] = now
-
-    task.spawn(function()
-        local ok, err = pcall(function()
-            return Webhook.Send(Adapter, url, kind, title, description, fields)
-        end)
-        if not ok then
-            warn("[Webhook] pcall error: " .. tostring(err))
-        elseif err then
-            warn("[Webhook] send failed: " .. tostring(err))
+    bossBtn.MouseButton1Click:Connect(function()
+        cycleBoss()
+        if Hooks and Hooks.StartRaid then
+            task.spawn(Hooks.StartRaid, State.ActiveRaidBoss, State.ActiveRaidDiff)
         end
     end)
-end
 
-local function setMode(nextMode)
-    if State.CurrentMode == nextMode then return end
-    local prev = State.CurrentMode
-    State.CurrentMode = nextMode
-    HudApi.SetStatus("APL: " .. nextMode)
-    print(string.format("[Kaitun] Mode: %s -> %s", prev, nextMode))
-    dispatchWebhook(
-        "mode_switch",
-        "Mode Switched",
-        string.format("`%s` -> `%s`", prev, nextMode),
-        {
-            { name = "Boss", value = string.format("%s (D%d)", State.ActiveRaidBoss, State.ActiveRaidDiff), inline = true },
-            { name = "Gems", value = tostring(State.Gems or "N/A"), inline = true },
-        },
-        "mode:" .. nextMode,
-        15
-    )
-end
-
-local function checkMilestones()
-    local minGems = (Config.Summon and Config.Summon.MinGemsToSummon) or 1000000
-    if type(State.Gems) == "number" and State.Gems >= minGems and not WebhookTracker.GemMilestoneSent then
-        WebhookTracker.GemMilestoneSent = true
-        dispatchWebhook(
-            "milestone",
-            "Gem Gate Milestone Reached",
-            string.format("Reached **%d** gems (gate: %d).", State.Gems, minGems),
-            Webhook.FormatMetrics(State.Gems, State.GemsSpent, State.Secrets, State.Divines, State.BossesDefeated),
-            "milestone:gems",
-            60
-        )
-    end
-
-    local every = (Config.Webhook and Config.Webhook.BossMilestoneEvery) or 25
-    local bucket = math.floor((State.BossesDefeated or 0) / math.max(1, every))
-    if bucket > WebhookTracker.BossMilestoneBucket then
-        WebhookTracker.BossMilestoneBucket = bucket
-        dispatchWebhook(
-            "milestone",
-            "Raid Clear Milestone",
-            string.format("Defeated **%d** bosses (`%s`).", State.BossesDefeated, formatDefeatedBreakdown()),
-            Webhook.FormatMetrics(State.Gems, State.GemsSpent, State.Secrets, State.Divines, State.BossesDefeated),
-            "milestone:boss:" .. tostring(bucket),
-            30
-        )
-    end
-end
-
-local function stopForThreshold(reason)
-    if not State.Running then return end
-    State.Running = false
-    State.Paused = true
-    setMode("Stopped")
-    if not WebhookTracker.StopSent then
-        WebhookTracker.StopSent = true
-        dispatchWebhook(
-            "threshold_stop",
-            "Kaitun Stopped (Threshold Reached)",
-            tostring(reason or "Threshold condition met."),
-            Webhook.FormatMetrics(State.Gems, State.GemsSpent, State.Secrets, State.Divines, State.BossesDefeated),
-            "threshold_stop",
-            0
-        )
-    end
-end
-
-local function syncGemDelta(currentGems)
-    if type(currentGems) ~= "number" then return end
-    if State.LastObservedGems ~= nil and currentGems < State.LastObservedGems then
-        State.GemsSpent += (State.LastObservedGems - currentGems)
-    end
-    State.Gems = currentGems
-    State.LastObservedGems = currentGems
-    checkMilestones()
-end
-
-local function recordBossDefeated(bossId, diff)
-    local id = tostring(bossId or Config.Raid.BossId)
-    State.BossesDefeated += 1
-    State.DefeatedByBoss[id] = (State.DefeatedByBoss[id] or 0) + 1
-    State.LastDefeatText = string.format("%s (D%d) #%d", id, tonumber(diff) or 1, State.DefeatedByBoss[id])
-    checkMilestones()
-end
-
-local GEM_BLOCKLIST = {
-    "tiermenu", "price", "pity", "moonkaitunoverlay",
-    "battlestatspanel", "headdps", "dps", "damage", "dmg", "wave", "timer", "hp", "health", "kill"
-}
-
-local function isBlockedGemPath(fullLower)
-    for _, pat in ipairs(GEM_BLOCKLIST) do
-        if string.find(fullLower, pat, 1, true) then return true end
-    end
-    return false
-end
-
-local function getHud()
-    local pg = LocalPlayer:FindFirstChild("PlayerGui")
-    local rb = pg and pg:FindFirstChild("RollBrawl")
-    return rb and rb:FindFirstChild("HUD")
-end
-
-local function resolveByDotPath(root, dotPath)
-    if not root or type(dotPath) ~= "string" or dotPath == "" then return nil end
-    local clean = dotPath:gsub("^Players%.[^%.]+%.PlayerGui%.", ""):gsub("^PlayerGui%.", "")
-    local cur = root
-    for seg in string.gmatch(clean, "[^%.]+") do
-        cur = cur and cur:FindFirstChild(seg)
-        if not cur then return nil end
-    end
-    return cur
-end
-
-local function parseNumberText(str)
-    if type(str) ~= "string" then return nil end
-    if string.find(str, "x1", 1, true) and string.find(str, "x10", 1, true) then return nil end
-    local cleaned = str:gsub(",", ""):gsub("%s+", "")
-    local numPart, suffix = cleaned:match("^([%d%.]+)([KkMmBbTt]?)$")
-    local base = tonumber(numPart)
-    if base then
-        local mult = { K = 1e3, M = 1e6, B = 1e9, T = 1e12 }
-        return base * (mult[string.upper(suffix or "")] or 1)
-    end
-    return tonumber(str:gsub("[^%d]", ""))
-end
-
-local function isGuiVisibleChain(inst)
-    local pg = LocalPlayer:FindFirstChild("PlayerGui")
-    local cur = inst
-    while cur and cur ~= pg do
-        if cur:IsA("GuiObject") and not cur.Visible then return false end
-        cur = cur.Parent
-    end
-    return true
-end
-
-local function resolveBannerPage()
-    local focus = Config.Summon.LimitedFocus or "MASK_REAPERS"
-    if focus == "FEATURED" then
-        Config.Summon.BannerPage = "FeaturedPage"
-        return "FeaturedPage"
-    end
-    Config.Summon.BannerPage = "LimitedPage"
-    return "LimitedPage"
-end
-
-local function selectMaskOrReaperSubTab(rollPanel, limitedPage)
-    if Config.Summon.LimitedFocus ~= "MASK_REAPERS" then
-        State.MatchedLimitedTab = "LimitedPage"
-        return limitedPage
-    end
-    local keywords = Config.Summon.TargetKeywords or { "mask", "reaper", "reapers", "scythemaster" }
-    for _, root in ipairs({ limitedPage, rollPanel }) do
-        if root then
-            for _, d in ipairs(root:GetDescendants()) do
-                if d:IsA("TextButton") or d:IsA("TextLabel") then
-                    local txt = string.lower(d.Name .. " " .. d.Text)
-                    for _, kw in ipairs(keywords) do
-                        if string.find(txt, kw, 1, true) then
-                            fireGuiClick(d)
-                            State.MatchedLimitedTab = d.Name
-                            local pageCandidate = d:FindFirstAncestorWhichIsA("Frame")
-                            if pageCandidate and pageCandidate:FindFirstChild("Pull10") then
-                                return pageCandidate
-                            end
-                        end
-                    end
-                end
-            end
+    diffBtn.MouseButton1Click:Connect(function()
+        cycleDiff()
+        if Hooks and Hooks.StartRaid then
+            task.spawn(Hooks.StartRaid, State.ActiveRaidBoss, State.ActiveRaidDiff)
         end
-    end
-    State.MatchedLimitedTab = "LimitedPage"
-    return limitedPage
-end
+    end)
 
-local function isSummonRevealActive()
-    local pg = LocalPlayer:FindFirstChild("PlayerGui")
-    if not pg then return false, nil end
-    for _, d in ipairs(pg:GetDescendants()) do
-        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible and isGuiVisibleChain(d) then
-            local full = string.lower(d:GetFullName())
-            if not full:find("moonkaitunoverlay") and not full:find("overlayhudgui") and not full:find("roll.panel") then
-                local t = string.lower(d.Text or "")
-                if t:find("tap for next", 1, true)
-                    or t:find("tap to close", 1, true)
-                    or t:find("new fighter", 1, true) then
-                    return true, d
-                end
-            end
-        end
-    end
-    return false, nil
-end
-
-local function stepSkipSummonPrompt(promptObj)
-    local pg = LocalPlayer:FindFirstChild("PlayerGui")
-    local skipPath = Config.Summon and Config.Summon.SkipButtonPath
-    if pg and type(skipPath) == "string" and skipPath ~= "" then
-        local node = resolveByDotPath(pg, skipPath)
-        if node and node:IsA("GuiObject") and node.Visible and isGuiVisibleChain(node) and fireGuiClick(node) then
-            return true
-        end
-    end
-    if pg then
-        for _, d in ipairs(pg:GetDescendants()) do
-            if (d:IsA("TextButton") or d:IsA("ImageButton")) and d.Visible and isGuiVisibleChain(d) then
-                local full = string.lower(d:GetFullName())
-                if not full:find("moonkaitunoverlay") and not full:find("overlayhudgui") and not full:find("roll.panel") then
-                    local n = string.lower(d.Name)
-                    local t = d:IsA("TextButton") and string.lower(d.Text or "") or ""
-                    if n:find("skip") or t:find("skip") or t:find("tap to close") or t:find("tap for next") then
-                        if fireGuiClick(d) then return true end
-                    end
-                end
-            end
-        end
-    end
-    if promptObj and fireGuiClick(promptObj) then return true end
-    return tapScreenCenter()
-end
-
-local function waitForSummonFinish()
-    local start = os.clock()
-    local deadline = start + (Config.Summon.MaxSkipWaitSeconds or 6)
-    local stallLimit = Config.Summon.StallTimeoutSeconds or 3
-    local lastPromptText = nil
-    local lastChangeAt = start
-    task.wait(0.5)
-    while os.clock() < deadline do
-        local active, promptObj = isSummonRevealActive()
-        if not active then return true end
-        local curText = promptObj and (promptObj.Text or "") or ""
-        if curText ~= lastPromptText then
-            lastPromptText = curText
-            lastChangeAt = os.clock()
-        elseif (os.clock() - lastChangeAt) >= stallLimit then
-            return false
-        end
-        State.LastSummonStatus = "Skipping reveal..."
-        if Config.Summon.SkipAnimation ~= false then
-            stepSkipSummonPrompt(promptObj)
-        end
-        task.wait(0.35)
-    end
-    return false
-end
-
-local function findPullButton(pageNode, batch)
-    if not pageNode then return nil end
-    local pullName = "Pull" .. tostring(batch)
-    local pullNode = pageNode:FindFirstChild(pullName, true)
-    if pullNode then
-        if pullNode:IsA("GuiButton") then return pullNode end
-        local btn = pullNode:FindFirstChildWhichIsA("GuiButton", true)
-        if btn then return btn end
-        local anc = pullNode:FindFirstAncestorWhichIsA("GuiButton")
-        if anc then return anc end
-    end
-    for _, d in ipairs(pageNode:GetDescendants()) do
-        if d:IsA("GuiButton") and d.Visible then
-            local n = string.lower(d.Name)
-            if n == string.lower(pullName) or n:find("pull" .. tostring(batch), 1, true) then
-                return d
-            end
-        end
-    end
-    return nil
-end
-
-local LiveGem = { BoundObj = nil, BoundConn = nil }
-
-local function bindLockedGemLabel()
-    local pg = LocalPlayer:FindFirstChild("PlayerGui")
-    local path = (Config.UI and Config.UI.GemLabelPath) or "RollBrawl.HUD.Gems.BlueGems.Label"
-    local obj = resolveByDotPath(pg, path)
-    if not obj or not (obj:IsA("TextLabel") or obj:IsA("TextButton")) then return false end
-    if isBlockedGemPath(string.lower(obj:GetFullName())) then return false end
-    if LiveGem.BoundObj == obj then return true end
-    if LiveGem.BoundConn then
-        pcall(function() LiveGem.BoundConn:Disconnect() end)
-        LiveGem.BoundConn = nil
-    end
-    LiveGem.BoundObj = obj
-    local function onChanged()
-        local num = parseNumberText(obj.Text or "")
-        if num then syncGemDelta(num) end
-    end
-    onChanged()
-    LiveGem.BoundConn = obj:GetPropertyChangedSignal("Text"):Connect(onChanged)
-    return true
-end
-
-Hooks = {
-    GetTeamPower = function()
-        local attr = LocalPlayer:GetAttribute("Power") or LocalPlayer:GetAttribute("TeamPower")
-        if type(attr) == "number" and attr > 0 then return attr end
-        local hud = getHud()
-        local pLbl = hud and hud:FindFirstChild("panel") and hud.panel:FindFirstChild("TeamPower") and hud.panel.TeamPower:FindFirstChild("Label")
-        if pLbl and pLbl:IsA("TextLabel") then return parseNumberText(pLbl.Text or "") or 0 end
-        return 0
-    end,
-
-    GetGems = function()
-        if bindLockedGemLabel() and LiveGem.BoundObj then
-            local num = parseNumberText(LiveGem.BoundObj.Text or "")
-            if num then return num end
-        end
-        return nil
-    end,
-
-    IsRaidClearedVisible = function()
-        local hud = getHud()
-        local ribbon = hud and hud:FindFirstChild("RaidResult") and hud.RaidResult:FindFirstChild("panel") and hud.RaidResult.panel:FindFirstChild("ribbon") and hud.RaidResult.panel.ribbon:FindFirstChild("Label")
-        if not ribbon or not ribbon:IsA("TextLabel") then return false end
-        return isGuiVisibleChain(ribbon) and string.find(string.upper(ribbon.Text), "CLEARED", 1, true) ~= nil
-    end,
-
-    IsInRaid = function()
-        local hud = getHud()
-        local leaveLbl = hud and hud:FindFirstChild("LeaveRaid") and hud.LeaveRaid:FindFirstChild("Label")
-        if leaveLbl and leaveLbl:IsA("TextLabel") and isGuiVisibleChain(leaveLbl) then return true end
-        return LocalPlayer:GetAttribute("InRaid") == true
-    end,
-
-    EnsureAutoRaid = function()
-        if not Config.Raid.AutoEnableRaidFight then return end
-        local hud = getHud()
-        local lbl = hud and hud:FindFirstChild("RaidAutoFight") and hud.RaidAutoFight:FindFirstChild("Label")
-        if lbl and lbl:IsA("TextLabel") and string.find(string.upper(lbl.Text), "OFF", 1, true) then
-            fireGuiClick(lbl)
-        end
-    end,
-
-    StartRaid = function(bossId, diff)
-        State.ActiveRaidBoss = bossId
-        State.ActiveRaidDiff = diff
-        setMode("Raid")
-        HudApi.SetStatus("RAID: " .. tostring(bossId) .. " D" .. tostring(diff))
-
-        local now = os.clock()
-        local probeCooldown = math.min(Config.Raid.FailCooldownSeconds or 3600, 15)
-        local probeHit = false
-
-        if now >= (State.RaidProbeRetryAt or 0) then
-            local raidFn = getRemote("Raid")
-            if raidFn and raidFn:IsA("RemoteFunction") then
-                local payloads = {
-                    { "Start", bossId, diff },
-                    { "Create", bossId, diff },
-                    { "Enter", bossId, diff },
-                    { { Action = "Start", BossId = bossId, Difficulty = diff } },
-                    { { Type = "Start", Boss = bossId, Diff = diff } },
-                    { bossId, diff },
-                }
-                for _, args in ipairs(payloads) do
-                    local ok, res = pcall(raidFn.InvokeServer, raidFn, table.unpack(args))
-                    if ok and res ~= nil then
-                        probeHit = true
-                        State.RaidProbeRetryAt = 0
-                        State.RaidRetryAt = 0
-                        break
-                    end
-                end
-            end
-
-            if not probeHit then
-                State.RaidProbeRetryAt = now + probeCooldown
-                State.RaidRetryAt = now + probeCooldown
-                setMode("RaidIdle")
-                State.LastSummonStatus = string.format("RaidProbe miss (backoff %.0fs)", probeCooldown)
-                HudApi.SetStatus("RAID IDLE (" .. tostring(math.floor(probeCooldown)) .. "s)")
-            end
+    focusBtn.MouseButton1Click:Connect(function()
+        if Config.Summon.LimitedFocus == "MASK_REAPERS" then
+            Config.Summon.LimitedFocus = "FEATURED"
+            focusBtn.Text = "FEAT"
         else
-            setMode("RaidIdle")
+            Config.Summon.LimitedFocus = "MASK_REAPERS"
+            focusBtn.Text = "LIM-MR"
         end
+    end)
 
-        safeFire("Ready")
-    end,
+    batchBtn.MouseButton1Click:Connect(cycleBatch)
 
-    SummonBatch = function()
-        if State.SummonBusy then
-            if (os.clock() - State.SummonBusySince) > 8 then
-                State.SummonBusy = false
-            else
-                return
-            end
+    sumBtn.MouseButton1Click:Connect(function()
+        Config.Summon.AutoSummon = not (Config.Summon.AutoSummon ~= false)
+        sumBtn.Text = Config.Summon.AutoSummon and "SUM: ON" or "SUM: OFF"
+    end)
+
+    d3Btn.MouseButton1Click:Connect(function()
+        Config.Render = Config.Render or {}
+        Config.Render.Disable3DRendering = not Config.Render.Disable3DRendering
+        apply3dToggle()
+    end)
+
+    dropsBtn.MouseButton1Click:Connect(function()
+        showDrops = not showDrops
+    end)
+
+    rollBtn.MouseButton1Click:Connect(function()
+        if Hooks and Hooks.SummonBatch then
+            task.spawn(Hooks.SummonBatch)
         end
+    end)
 
-        State.SummonBusy = true
-        State.SummonBusySince = os.clock()
-        HudApi.SetStatus("SUMMON: BUSY")
+    rstBtn.MouseButton1Click:Connect(function()
+        State.GemsSpent = 0
+        State.Secrets = 0
+        State.Divines = 0
+        State.BossesDefeated = 0
+        State.DefeatedByBoss = {}
+        State.LastDefeatText = "None yet"
+        State.RaidProbeRetryAt = 0
+        State.RaidRetryAt = 0
+    end)
 
-        local okRun, errRun = pcall(function()
-            if isSummonRevealActive() then
-                local cleared = waitForSummonFinish()
-                State.LastSummonStatus = cleared and "Cleared reveal" or "Reveal stalled"
-                return
-            end
+    OverlayApi.Refresh = function()
+        if not sg or not sg.Parent then return end
+        local bossId = State.ActiveRaidBoss or Config.Raid.BossId
+        local bossLabel = (Config.Raid.BossLabels and Config.Raid.BossLabels[bossId]) or bossId
+        local diff = tonumber(State.ActiveRaidDiff) or 1
+        local meta = getDiffMeta and getDiffMeta(bossId, diff) or { name = "NORMAL", recPower = 30000 }
+        local liveGems = (callHook and callHook("GetGems")) or State.Gems
+        local power = (callHook and callHook("GetTeamPower")) or 0
+        local lv = LocalPlayer:GetAttribute("Level") or LocalPlayer:GetAttribute("Lv") or "?"
+        local retryRem = math.max(0, math.ceil((State.RaidRetryAt or 0) - os.clock()))
+        local gemText = type(liveGems) == "number" and tostring(liveGems) or "N/A"
+        local lockTag = (LiveGem and LiveGem.BoundObj) and " [LOCKED]" or ""
+        local drops = (Config.Raid.BossDrops and Config.Raid.BossDrops[bossId]) or {}
 
-            State.SummonAttempts += 1
-            local batch = Config.Summon.BatchSize or 50
-            local pageName = resolveBannerPage()
-            local hud = getHud()
-            local rollPanel = hud and hud:FindFirstChild("Roll") and hud.Roll:FindFirstChild("panel")
-            local pageNode = rollPanel and rollPanel:FindFirstChild(pageName, true)
+        titleLbl.Text = string.format("APL v9.4.5 | %s | Gems:%s", tostring(bossLabel), gemText)
+        pauseBtn.Text = State.Paused and "RESUME" or "PAUSE"
+        diffBtn.Text = "D" .. tostring(diff)
+        sumBtn.Text = (Config.Summon.AutoSummon ~= false) and "SUM: ON" or "SUM: OFF"
+        d3Btn.Text = (Config.Render and Config.Render.Disable3DRendering) and "3D: OFF" or "3D: ON"
 
-            if pageName == "LimitedPage" and pageNode then
-                pageNode = selectMaskOrReaperSubTab(rollPanel, pageNode)
-            end
+        local lines = {
+            string.format("Lv: %s | Power: %s | Mode: %s", tostring(lv), tostring(power), tostring(State.CurrentMode)),
+            string.format("Boss: %s (%s) | Diff: %s (Rec %s)", tostring(bossLabel), tostring(bossId), tostring(meta.name), tostring(meta.recPower)),
+            string.format("Focus: %s (x%s) | Tab: %s", tostring(Config.Summon.LimitedFocus), tostring(Config.Summon.BatchSize), tostring(State.MatchedLimitedTab)),
+            string.format("Gems: %s%s | Spent: %s", gemText, lockTag, tostring(State.GemsSpent or 0)),
+            string.format("Secrets: %s | Divines: %s", tostring(State.Secrets or 0), tostring(State.Divines or 0)),
+            string.format("Bosses Defeated: %s | Retry: %ds", tostring(State.BossesDefeated or 0), retryRem),
+            string.format("Last Clear: %s", tostring(State.LastDefeatText or "None yet")),
+            string.format("Breakdown: %s", formatDefeatedBreakdown and formatDefeatedBreakdown() or "none"),
+            showDrops and ("Drops: " .. table.concat(drops, ", ")) or ("Drops (" .. tostring(#drops) .. " items) -> tap DROPS"),
+            string.format("Summon: %s (%d/%d)", tostring(State.LastSummonStatus), State.SummonSuccesses or 0, State.SummonAttempts or 0),
+            string.format("GemPath: %s", tostring(Config.UI and Config.UI.GemLabelPath or "RollBrawl.HUD.Gems.BlueGems.Label")),
+        }
+        statsLbl.Text = table.concat(lines, "\n")
+    end
 
-            local pullBtn = findPullButton(pageNode or rollPanel, batch)
-            local beforeGems = callHook("GetGems")
+    OverlayApi.Destroy = function()
+        if sg and sg.Parent then sg:Destroy() end
+    end
 
-            if pullBtn then
-                local fired = fireGuiClick(pullBtn)
-                if not fired and pullBtn.AbsoluteSize.Magnitude > 0 then
-                    local pos = pullBtn.AbsolutePosition + (pullBtn.AbsoluteSize * 0.5)
-                    fired = tapAt(pos.X, pos.Y)
-                end
-                if fired then
-                    State.SummonSuccesses += 1
-                    State.LastSummonStatus = string.format("Clicked %s (x%d)", pullBtn.Name, batch)
-                    local finished = waitForSummonFinish()
-                    local afterGems = callHook("GetGems")
-                    if type(beforeGems) == "number" and type(afterGems) == "number" and afterGems < beforeGems then
-                        syncGemDelta(afterGems)
-                    end
-                    State.LastSummonStatus = finished and string.format("Done x%d", batch) or ("Done/NoReveal x" .. tostring(batch))
-                    return
-                end
-            end
+    OverlayApi.Refresh()
+end
 
-            local r = getRemote("Roll")
-            if r and r:IsA("RemoteFunction") then
-                local ok, res = pcall(r.InvokeServer, r, pageName, batch)
-                if ok then
-                    State.SummonSuccesses += 1
-                    State.LastSummonStatus = "RF OK (" .. tostring(res) .. ")"
-                    waitForSummonFinish()
-                    return
-                end
-            elseif r and r:IsA("RemoteEvent") then
-                local ok = pcall(r.FireServer, r, pageName, batch)
-                if ok then
-                    State.SummonSuccesses += 1
-                    State.LastSummonStatus = "RE OK"
-                    waitForSummonFinish()
-                end
-            end
-        end)
+mountKaitunOverlay()
 
-        State.SummonBusy = false
-        if not okRun then
-            State.LastSummonStatus = "ERR: " .. tostring(errRun)
-            HudApi.SetStatus("SUMMON ERR")
-        else
-            HudApi.SetStatus("APL: " .. State.CurrentMode)
-        end
-    end,
-}
-
--- Heartbeat so AplHud stays alive even if your file's main loop was omitted above
 task.spawn(function()
     while State.Running do
-        if not State.Paused then
-            local g = callHook("GetGems")
-            if type(g) == "number" then syncGemDelta(g) end
-            if callHook("IsRaidClearedVisible") then
-                recordBossDefeated(State.ActiveRaidBoss, State.ActiveRaidDiff)
-            end
-            callHook("EnsureAutoRaid")
-        end
-        task.wait(Config.Summon.AutoSummonTick or 1.5)
+        OverlayApi.Refresh()
+        task.wait(1)
     end
 end)
