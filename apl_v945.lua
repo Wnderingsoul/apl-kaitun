@@ -1,40 +1,13 @@
 -- ==========================================================================
--- KAITUN OVERLAY UI (v9.4.2 Telemetry Panel Port for v9.4.5 - Hardened)
+-- KAITUN OVERLAY UI (v9.4.5 Consolidated + Responsive Bottom Bar + 3D Guard)
 -- ==========================================================================
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 
 local env = (getgenv and getgenv()) or _G
 local LocalPlayer = LocalPlayer or Players.LocalPlayer
-local Config = Config or env.KaitunConfig or {
-    Raid = { BossId = "raid_gun", BossList = { "raid_gun", "rb_golem", "rb_owl" }, BossLabels = {}, BossDrops = {}, StartDiff = 1 },
-    Summon = { BatchSize = 50, LimitedFocus = "MASK_REAPERS", AutoSummon = true },
-    Render = { Disable3DRendering = false },
-    UI = { ShowStatsOverlay = true, GemLabelPath = "RollBrawl.HUD.Gems.BlueGems.Label" },
-}
-env.KaitunConfig = Config
-
-local State = State or env.KaitunState or {
-    Running = true,
-    Paused = false,
-    CurrentMode = "RaidIdle",
-    ActiveRaidBoss = Config.Raid.BossId or "raid_gun",
-    ActiveRaidDiff = Config.Raid.StartDiff or 1,
-    RaidRetryAt = 0,
-    RaidProbeRetryAt = 0,
-    Gems = nil,
-    GemsSpent = 0,
-    Secrets = 0,
-    Divines = 0,
-    BossesDefeated = 0,
-    DefeatedByBoss = {},
-    LastDefeatText = "None yet",
-    SummonSuccesses = 0,
-    SummonAttempts = 0,
-    LastSummonStatus = "Idle",
-    MatchedLimitedTab = "LimitedPage",
-}
-env.KaitunState = State
+local Config = Config or env.KaitunConfig
+local State = State or env.KaitunState
 
 local OverlayApi = {
     Refresh = function() end,
@@ -49,9 +22,19 @@ local function resolveUiParent()
     return LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
 end
 
+local function set3dRenderingSafe(enabled)
+    local ok, err = pcall(function()
+        RunService:Set3dRenderingEnabled(enabled)
+    end)
+    if ok then
+        return true, enabled and "3D: ON" or "3D: OFF"
+    end
+    return false, "3D: ERR"
+end
+
 local function mountKaitunOverlay()
     local parent = resolveUiParent()
-    if not parent then return end
+    if not parent or not Config or not State then return end
 
     for _, containerName in ipairs({ "OverlayHUDGui", "KaitunRenderBackdrop", "AplHud", "AplToast", "KaitunOverlay", "KaitunOverlayErr" }) do
         local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
@@ -97,7 +80,7 @@ local function mountKaitunOverlay()
     titleLbl.Font = Enum.Font.GothamBold
     titleLbl.TextSize = 15
     titleLbl.TextXAlignment = Enum.TextXAlignment.Left
-    titleLbl.Text = "APL v9.4.5 | Arsenal Horror | Gems:N/A"
+    titleLbl.Text = "APL v9.4.5 | Booting..."
     titleLbl.Parent = header
 
     local function makeHeaderBtn(text, offsetX, width, bg)
@@ -137,45 +120,49 @@ local function mountKaitunOverlay()
     statsLbl.TextWrapped = true
     statsLbl.Parent = bodyFrame
 
-    -- Bottom Action Strip
-    local bottomBar = Instance.new("Frame")
+    -- Responsive Bottom Action Strip (no right-edge clipping)
+    local bottomBar = Instance.new("ScrollingFrame")
     bottomBar.Name = "BottomBar"
     bottomBar.Size = UDim2.new(1, -24, 0, 48)
     bottomBar.Position = UDim2.new(0, 12, 1, -58)
     bottomBar.BackgroundTransparency = 1
+    bottomBar.BorderSizePixel = 0
+    bottomBar.ScrollBarThickness = 3
+    bottomBar.ScrollingDirection = Enum.ScrollingDirection.X
+    bottomBar.AutomaticCanvasSize = Enum.AutomaticSize.X
+    bottomBar.CanvasSize = UDim2.new(0, 0, 0, 0)
     bottomBar.Parent = root
 
     local layout = Instance.new("UIListLayout")
     layout.FillDirection = Enum.FillDirection.Horizontal
     layout.HorizontalAlignment = Enum.HorizontalAlignment.Left
     layout.VerticalAlignment = Enum.VerticalAlignment.Center
-    layout.Padding = UDim.new(0, 8)
+    layout.Padding = UDim.new(0, 6)
     layout.Parent = bottomBar
 
-    local function makeActionBtn(label)
+    local function makeActionBtn(label, w)
         local b = Instance.new("TextButton")
-        b.Size = UDim2.new(0, 92, 0, 40)
+        b.Size = UDim2.new(0, w or 78, 0, 38)
         b.BackgroundColor3 = Color3.fromRGB(30, 41, 59)
         b.BorderSizePixel = 0
         b.TextColor3 = Color3.fromRGB(241, 245, 249)
         b.Font = Enum.Font.GothamBold
-        b.TextSize = 12
+        b.TextSize = 11
         b.Text = label
         b.Parent = bottomBar
         return b
     end
 
-    local bossBtn  = makeActionBtn("BOSS")
-    local diffBtn  = makeActionBtn("D" .. tostring(Config.Raid.StartDiff or 1))
-    local focusBtn = makeActionBtn("LIM-MR")
-    local batchBtn = makeActionBtn("x" .. tostring(Config.Summon.BatchSize or 50))
-    local sumBtn   = makeActionBtn("SUM: ON")
-    local d3Btn    = makeActionBtn("3D: ON")
-    local dropsBtn = makeActionBtn("DROPS")
-    local rollBtn  = makeActionBtn("ROLL")
-    local rstBtn   = makeActionBtn("RST")
+    local bossBtn  = makeActionBtn("BOSS", 72)
+    local diffBtn  = makeActionBtn("D" .. tostring(Config.Raid.StartDiff or 1), 54)
+    local focusBtn = makeActionBtn("LIM-MR", 76)
+    local batchBtn = makeActionBtn("x" .. tostring(Config.Summon.BatchSize or 50), 56)
+    local sumBtn   = makeActionBtn("SUM: ON", 84)
+    local d3Btn    = makeActionBtn("3D: ON", 74)
+    local dropsBtn = makeActionBtn("DROPS", 76)
+    local rollBtn  = makeActionBtn("ROLL", 68)
+    local rstBtn   = makeActionBtn("RST", 60)
 
-    -- Mini pill when collapsed with "-"
     local miniPill = Instance.new("TextButton")
     miniPill.Name = "MiniPill"
     miniPill.Visible = false
@@ -191,9 +178,18 @@ local function mountKaitunOverlay()
 
     local showDrops = false
     local collapsed = false
+    local last3dStatus = nil
+
+    local function sync3dState()
+        Config.Render = Config.Render or {}
+        local disable3d = Config.Render.Disable3DRendering == true
+        local ok, label = set3dRenderingSafe(not disable3d)
+        last3dStatus = ok and label or "3D: ERR"
+        d3Btn.Text = last3dStatus
+    end
 
     local function cycleBoss()
-        local list = Config.Raid.BossList or { "raid_gun", "rb_golem", "rb_owl" }
+        local list = (Config.Raid and Config.Raid.BossList) or { "raid_gun", "rb_golem", "rb_owl" }
         local idx = 1
         for i, id in ipairs(list) do
             if id == State.ActiveRaidBoss then
@@ -223,14 +219,6 @@ local function mountKaitunOverlay()
         end
         Config.Summon.BatchSize = nextVal
         batchBtn.Text = "x" .. tostring(nextVal)
-    end
-
-    local function apply3dToggle()
-        local disable3d = Config.Render and Config.Render.Disable3DRendering
-        pcall(function()
-            RunService:Set3dRenderingEnabled(not disable3d)
-        end)
-        d3Btn.Text = disable3d and "3D: OFF" or "3D: ON"
     end
 
     uisBtn.MouseButton1Click:Connect(function()
@@ -289,8 +277,8 @@ local function mountKaitunOverlay()
 
     d3Btn.MouseButton1Click:Connect(function()
         Config.Render = Config.Render or {}
-        Config.Render.Disable3DRendering = not Config.Render.Disable3DRendering
-        apply3dToggle()
+        Config.Render.Disable3DRendering = not (Config.Render.Disable3DRendering == true)
+        sync3dState()
     end)
 
     dropsBtn.MouseButton1Click:Connect(function()
@@ -300,6 +288,8 @@ local function mountKaitunOverlay()
     rollBtn.MouseButton1Click:Connect(function()
         if Hooks and Hooks.SummonBatch then
             task.spawn(Hooks.SummonBatch)
+        else
+            State.LastSummonStatus = "No SummonBatch hook"
         end
     end)
 
@@ -316,8 +306,8 @@ local function mountKaitunOverlay()
 
     OverlayApi.Refresh = function()
         if not sg or not sg.Parent then return end
-        local bossId = State.ActiveRaidBoss or Config.Raid.BossId or "raid_gun"
-        local bossLabel = (Config.Raid.BossLabels and Config.Raid.BossLabels[bossId]) or bossId
+        local bossId = State.ActiveRaidBoss or (Config.Raid and Config.Raid.BossId) or "raid_gun"
+        local bossLabel = (Config.Raid and Config.Raid.BossLabels and Config.Raid.BossLabels[bossId]) or bossId
         local diff = tonumber(State.ActiveRaidDiff) or 1
         local meta = (type(getDiffMeta) == "function" and getDiffMeta(bossId, diff)) or { name = "NORMAL", recPower = 30000 }
         local liveGems = (type(callHook) == "function" and callHook("GetGems")) or State.Gems
@@ -326,14 +316,19 @@ local function mountKaitunOverlay()
         local retryRem = math.max(0, math.ceil((State.RaidRetryAt or 0) - os.clock()))
         local gemText = type(liveGems) == "number" and tostring(liveGems) or "N/A"
         local lockTag = (LiveGem and LiveGem.BoundObj) and " [LOCKED]" or ""
-        local drops = (Config.Raid.BossDrops and Config.Raid.BossDrops[bossId]) or {}
+        local drops = (Config.Raid and Config.Raid.BossDrops and Config.Raid.BossDrops[bossId]) or {}
         local breakdownText = (type(formatDefeatedBreakdown) == "function" and formatDefeatedBreakdown()) or "none"
 
         titleLbl.Text = string.format("APL v9.4.5 | %s | Gems:%s", tostring(bossLabel), gemText)
         pauseBtn.Text = State.Paused and "RESUME" or "PAUSE"
         diffBtn.Text = "D" .. tostring(diff)
-        sumBtn.Text = (Config.Summon.AutoSummon ~= false) and "SUM: ON" or "SUM: OFF"
-        d3Btn.Text = (Config.Render and Config.Render.Disable3DRendering) and "3D: OFF" or "3D: ON"
+        batchBtn.Text = "x" .. tostring(Config.Summon and Config.Summon.BatchSize or 50)
+        sumBtn.Text = (Config.Summon and Config.Summon.AutoSummon ~= false) and "SUM: ON" or "SUM: OFF"
+        if last3dStatus then
+            d3Btn.Text = last3dStatus
+        else
+            d3Btn.Text = (Config.Render and Config.Render.Disable3DRendering) and "3D: OFF" or "3D: ON"
+        end
 
         local lines = {
             string.format("Lv: %s | Power: %s | Mode: %s", tostring(lv), tostring(power), tostring(State.CurrentMode)),
