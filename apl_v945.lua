@@ -1,6 +1,6 @@
 -- ==========================================================================
 -- ANIME PIXEL LEGENDS - RAID-ONLY KAITUN (v9.4.5: CONSOLIDATED + OVERLAY)
--- PlayerGui-first KaitunOverlay • Blackout below UI • AutoRaid + Gear
+-- PlayerGui-first KaitunOverlay • Blackout below UI • Hardcoded Raid Remotes
 -- ==========================================================================
 
 getgenv().KaitunConfig = getgenv().KaitunConfig or {
@@ -386,26 +386,51 @@ local function scanGearRemotes()
     return found
 end
 
-local function fireRaidGuiFallback(bossId, diff)
+local function getScanTargets()
+    local targets = { remotes = {}, buttons = {} }
+    local preferredRemotes = {
+        "ReplicatedStorage.Remotes.Raid",
+        "ReplicatedStorage.Remotes.Dungeon",
+        "ReplicatedStorage.Remotes.WorldBoss",
+        "ReplicatedStorage.Remotes.DungeonParty",
+        "ReplicatedStorage.Remotes.Party",
+    }
+    local preferredButtons = {
+        "RollBrawl.HUD.Menu.Tab_play",
+        "RollBrawl.HUD.RaidAutoFight",
+    }
+
     local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
-    if not pg then return false end
-    local targetLower = string.lower(tostring(bossId or ""))
-    for _, obj in ipairs(pg:GetDescendants()) do
-        if obj:IsA("GuiButton") then
-            local n = string.lower(obj.Name)
-            local t = obj:IsA("TextButton") and string.lower(obj.Text or "") or ""
-            if string.find(n, "raid", 1, true)
-                or string.find(n, "start", 1, true)
-                or string.find(t, "start", 1, true)
-                or (targetLower ~= "" and string.find(n, targetLower, 1, true))
-            then
-                if fireGuiClick(obj) then
-                    return true
-                end
+    for _, path in ipairs(preferredRemotes) do
+        local inst = resolveByDotPath(game, path)
+        if inst and (inst:IsA("RemoteFunction") or inst:IsA("RemoteEvent")) then
+            table.insert(targets.remotes, inst)
+        end
+    end
+    for _, path in ipairs(preferredButtons) do
+        local inst = pg and resolveByDotPath(pg, path)
+        if inst and inst:IsA("GuiButton") then
+            table.insert(targets.buttons, inst)
+        end
+    end
+
+    local overlay = pg and pg:FindFirstChild("KaitunOverlay")
+    local raw = getgenv().KaitunScanData
+    if type(raw) == "table" then
+        for _, path in ipairs(raw.remotes or {}) do
+            local inst = resolveByDotPath(game, path)
+            if inst and (inst:IsA("RemoteFunction") or inst:IsA("RemoteEvent")) then
+                table.insert(targets.remotes, inst)
+            end
+        end
+        for _, path in ipairs(raw.buttons or {}) do
+            local inst = resolveByDotPath(game, path)
+            if inst and inst:IsA("GuiButton") and not (overlay and inst:IsDescendantOf(overlay)) then
+                table.insert(targets.buttons, inst)
             end
         end
     end
-    return false
+    return targets
 end
 
 local BlackoutGui = nil
@@ -567,16 +592,25 @@ Hooks = {
         Config.Raid.StartDiff = diff
         setMode("Raid")
 
+        local scanned = getScanTargets()
         local candidates = {}
+        local seen = {}
+
+        for _, rem in ipairs(scanned.remotes) do
+            if not seen[rem] then
+                seen[rem] = true
+                table.insert(candidates, rem)
+            end
+        end
         for _, inst in ipairs(RemotesRoot:GetDescendants()) do
-            if inst:IsA("RemoteFunction") or inst:IsA("RemoteEvent") then
+            if not seen[inst] and (inst:IsA("RemoteFunction") or inst:IsA("RemoteEvent")) then
                 local lower = string.lower(inst.Name)
                 if string.find(lower, "raid", 1, true)
                     or string.find(lower, "boss", 1, true)
                     or string.find(lower, "dungeon", 1, true)
-                    or string.find(lower, "queue", 1, true)
-                    or string.find(lower, "match", 1, true)
+                    or string.find(lower, "party", 1, true)
                 then
+                    seen[inst] = true
                     table.insert(candidates, inst)
                 end
             end
@@ -616,9 +650,14 @@ Hooks = {
                 if hit then break end
             end
 
-            if not hit and fireRaidGuiFallback(bossId, diff) then
-                hit = true
-                State.LastSummonStatus = "Raid UI click"
+            if not hit then
+                for _, btn in ipairs(scanned.buttons) do
+                    if btn.Visible and fireGuiClick(btn) then
+                        hit = true
+                        State.LastSummonStatus = "Scan UI: " .. btn.Name
+                        break
+                    end
+                end
             end
 
             if not hit then
