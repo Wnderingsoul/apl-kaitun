@@ -1,6 +1,6 @@
 -- ==========================================================================
 -- ANIME PIXEL LEGENDS - RAID-ONLY KAITUN (v9.4.5: GEAR +5 + 1M X50 GATE)
--- Full update: Adapter + Webhook.Send() + Hardened OverlayHUD + Summon/Gear
+-- Full update: Adapter + Webhook.Send() + Hardened OverlayHUD + Fallback HUD
 -- ==========================================================================
 
 getgenv().KaitunConfig = getgenv().KaitunConfig or {
@@ -844,7 +844,7 @@ Hooks = {
                     { { Type = "Start", Boss = bossId, Diff = diff } },
                     { bossId, diff },
                 }
-                for i, args in ipairs(payloads) do
+                for _, args in ipairs(payloads) do
                     local ok, res = pcall(raidFn.InvokeServer, raidFn, table.unpack(args))
                     if ok and res ~= nil then
                         probeHit = true
@@ -1013,18 +1013,154 @@ local function applyRenderMode()
 end
 
 -- ==========================================================================
--- MOUNT OVERLAY_HUD & BOOT
+-- FALLBACK HUD + MOUNT OVERLAY_HUD & BOOT
 -- ==========================================================================
-local function mountHud()
-    if not OverlayHUD or type(OverlayHUD.Mount) ~= "function" then
-        return
+local function createFallbackHud(parentGui, callbacks)
+    local existing = parentGui:FindFirstChild("OverlayHUDGui")
+    if existing then existing:Destroy() end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "OverlayHUDGui"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 9999
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = gui.Parent or parentGui
+
+    local frame = Instance.new("Frame")
+    frame.Name = "FallbackHUD"
+    frame.AnchorPoint = Vector2.new(0.5, 0)
+    frame.Position = UDim2.new(0.5, 0, 0, 14)
+    frame.Size = UDim2.new(0, 420, 0, 168)
+    frame.BackgroundColor3 = Color3.fromHex("#0E1117")
+    frame.BorderSizePixel = 0
+    frame.Parent = gui
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 10)
+    corner.Parent = frame
+
+    local scale = Instance.new("UIScale")
+    scale.Name = "ResponsiveScale"
+    scale.Parent = frame
+
+    local function syncScale()
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(720, 1280)
+        local isPortrait = vp.X < 640 or (vp.X / math.max(1, vp.Y)) < 1.15
+        frame.Size = isPortrait and UDim2.new(0, 360, 0, 196) or UDim2.new(0, 520, 0, 152)
+        local sx = (vp.X * 0.92) / frame.Size.X.Offset
+        local sy = (vp.Y * 0.45) / frame.Size.Y.Offset
+        scale.Scale = math.clamp(math.min(sx, sy, 1.15), 0.55, 1.15)
     end
-    local parentGui = (gethui and gethui()) or LocalPlayer:WaitForChild("PlayerGui")
-    HudInstance = OverlayHUD.Mount(parentGui, {
+    syncScale()
+
+    local cam = workspace.CurrentCamera
+    if cam then
+        cam:GetPropertyChangedSignal("ViewportSize"):Connect(syncScale)
+    end
+
+    local status = Instance.new("TextLabel")
+    status.Size = UDim2.new(1, -16, 0, 44)
+    status.Position = UDim2.new(0, 8, 0, 8)
+    status.BackgroundTransparency = 1
+    status.Font = Enum.Font.GothamBold
+    status.TextSize = 12
+    status.TextColor3 = Color3.fromHex("#F3F4F6")
+    status.TextXAlignment = Enum.TextXAlignment.Left
+    status.TextWrapped = true
+    status.Text = "APL v9.4.5 (Fallback HUD) • Initializing..."
+    status.Parent = frame
+
+    local urlBox = Instance.new("TextBox")
+    urlBox.Size = UDim2.new(1, -104, 0, 30)
+    urlBox.Position = UDim2.new(0, 8, 0, 58)
+    urlBox.BackgroundColor3 = Color3.fromHex("#161B26")
+    urlBox.TextColor3 = Color3.fromHex("#F3F4F6")
+    urlBox.PlaceholderText = "Discord Webhook URL..."
+    urlBox.TextSize = 11
+    urlBox.ClearTextOnFocus = false
+    urlBox.Parent = frame
+
+    local testBtn = Instance.new("TextButton")
+    testBtn.Size = UDim2.new(0, 82, 0, 30)
+    testBtn.Position = UDim2.new(1, -90, 0, 58)
+    testBtn.BackgroundColor3 = Color3.fromHex("#3B82F6")
+    testBtn.TextColor3 = Color3.fromHex("#FFFFFF")
+    testBtn.Font = Enum.Font.GothamBold
+    testBtn.TextSize = 11
+    testBtn.Text = "TEST HOOK"
+    testBtn.Parent = frame
+
+    local running = true
+    local renderSaver = Config.Render and Config.Render.Disable3DRendering == true
+    local autoSummon = Config.Summon and Config.Summon.AutoSummon == true
+
+    local function makeBtn(label, xScale, xOff, onClick)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(0.32, -6, 0, 34)
+        b.Position = UDim2.new(xScale, xOff, 0, 98)
+        b.BackgroundColor3 = Color3.fromHex("#1E2534")
+        b.TextColor3 = Color3.fromHex("#F3F4F6")
+        b.Font = Enum.Font.GothamSemibold
+        b.TextSize = 11
+        b.Text = label
+        b.Parent = frame
+        b.Activated:Connect(function() onClick(b) end)
+        return b
+    end
+
+    local startBtn = makeBtn("Pause", 0, 8, function(b)
+        running = not running
+        b.Text = running and "Pause" or "Start"
+        if callbacks.onToggleStartStop then callbacks.onToggleStartStop(running) end
+    end)
+
+    local renderBtn = makeBtn(renderSaver and "Render: OFF" or "Render: ON", 0.33, 6, function(b)
+        renderSaver = not renderSaver
+        b.Text = renderSaver and "Render: OFF" or "Render: ON"
+        if callbacks.onToggleRenderSaver then callbacks.onToggleRenderSaver(renderSaver) end
+    end)
+
+    local summonBtn = makeBtn(autoSummon and "Summon: ON" or "Summon: OFF", 0.66, 4, function(b)
+        autoSummon = not autoSummon
+        b.Text = autoSummon and "Summon: ON" or "Summon: OFF"
+        if callbacks.onToggleAutoSummon then callbacks.onToggleAutoSummon(autoSummon) end
+    end)
+
+    testBtn.Activated:Connect(function()
+        local url = (urlBox.Text or ""):match("^%s*(.-)%s*$") or ""
+        if callbacks.onSaveUrl then callbacks.onSaveUrl(url) end
+        if callbacks.onTestWebhook then callbacks.onTestWebhook(url) end
+    end)
+
+    return {
+        Update = function(_, s)
+            if type(s) ~= "table" then return end
+            if s.webhookUrl and s.webhookUrl ~= "" and urlBox.Text == "" then
+                urlBox.Text = s.webhookUrl
+            end
+            status.Text = string.format(
+                "Mode: %s | %s | Gems: %s | Hook: %s",
+                tostring(s.mode or "Idle"),
+                tostring(s.bossProgress or ""),
+                tostring(s.gems or 0),
+                tostring(s.webhookStatus or "Idle")
+            )
+            if s.isRunning ~= nil then
+                running = s.isRunning == true
+                startBtn.Text = running and "Pause" or "Start"
+            end
+        end,
+    }
+end
+
+local function mountHud()
+    local callbacks = {
         onToggleStartStop = function(isRunning)
             State.Running = true
             State.Paused = not isRunning
-            setMode(if State.Paused then "Paused" else "RaidIdle")
+            setMode(State.Paused and "Paused" or "RaidIdle")
             pushHudState()
         end,
         onToggleRenderSaver = function(isEnabled)
@@ -1040,8 +1176,8 @@ local function mountHud()
             Config.Webhook = Config.Webhook or {}
             Config.Webhook.Enabled = true
             Config.Webhook.Url = url
-            State.WebhookKind = if url ~= "" then "saved" else "idle"
-            State.WebhookStatus = if url ~= "" then "URL saved" else "URL cleared"
+            State.WebhookKind = url ~= "" and "saved" or "idle"
+            State.WebhookStatus = url ~= "" and "URL saved" or "URL cleared"
             pushHudState()
         end,
         onTestWebhook = function(url)
@@ -1051,14 +1187,41 @@ local function mountHud()
             dispatchWebhook(
                 "session_start",
                 "Webhook Test Ping",
-                "Manual test from APL v9.4.5 OverlayHUD.",
+                "Manual test from APL v9.4.5 HUD.",
                 Webhook.FormatMetrics(State.Gems, State.GemsSpent, State.Secrets, State.Divines, State.BossesDefeated),
                 "test_ping",
                 0
             )
         end,
-    })
-    pushHudState()
+    }
+
+    local targets = {}
+    if gethui then
+        local ok, h = pcall(gethui)
+        if ok and h then table.insert(targets, h) end
+    end
+    local pg = LocalPlayer:FindFirstChild("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 10)
+    if pg then table.insert(targets, pg) end
+
+    if OverlayHUD and type(OverlayHUD.Mount) == "function" then
+        for _, parentGui in ipairs(targets) do
+            local ok, inst = pcall(OverlayHUD.Mount, parentGui, callbacks)
+            if ok and inst then
+                HudInstance = inst
+                pushHudState()
+                return
+            end
+        end
+    end
+
+    for _, parentGui in ipairs(targets) do
+        local ok, inst = pcall(createFallbackHud, parentGui, callbacks)
+        if ok and inst then
+            HudInstance = inst
+            pushHudState()
+            return
+        end
+    end
 end
 
 applyRenderMode()
