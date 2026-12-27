@@ -1,6 +1,6 @@
 -- ==========================================================================
--- ANIME PIXEL LEGENDS - RAID-ONLY KAITUN (v9.4.5: GEAR +5 + 1M X50 GATE)
--- Full update: Adapter + Webhook.Send() + Hardened OverlayHUD + Fallback HUD
+-- ANIME PIXEL LEGENDS - RAID-ONLY KAITUN (v9.4.5: HEADLESS / NO OVERLAY)
+-- Adapter + Webhook.Send() + Summon/Gear hooks (no fallback HUD/backdrop)
 -- ==========================================================================
 
 getgenv().KaitunConfig = getgenv().KaitunConfig or {
@@ -70,7 +70,7 @@ getgenv().KaitunConfig = getgenv().KaitunConfig or {
     },
     Render = {
         Disable3DRendering = false,
-        BlankVoid = true,
+        BlankVoid = false,
         DisableAnimations = true,
     },
     Reconnect = {
@@ -85,14 +85,7 @@ getgenv().KaitunConfig = getgenv().KaitunConfig or {
         BossMilestoneEvery = 25,
     },
     UI = {
-        ShowStatsOverlay = true,
-        Width = 680,
-        Height = 416,
-        MinWidth = 320,
-        MinHeight = 200,
-        MaxWidth = 760,
-        MaxHeight = 540,
-        UseLegacyDraggable = false,
+        ShowStatsOverlay = false,
         GemLabelPath = "RollBrawl.HUD.Gems.BlueGems.Label",
         LockGemPath = true,
     },
@@ -101,10 +94,23 @@ getgenv().KaitunConfig = getgenv().KaitunConfig or {
 local Config = getgenv().KaitunConfig
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
 local VirtualInputManager = pcall(function() return game:GetService("VirtualInputManager") end) and game:GetService("VirtualInputManager") or nil
 local LocalPlayer = Players.LocalPlayer
+
+-- Clean up any previously mounted overlay/backdrop instances
+for _, containerName in ipairs({ "OverlayHUDGui", "KaitunRenderBackdrop" }) do
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if pg and pg:FindFirstChild(containerName) then
+        pcall(function() pg[containerName]:Destroy() end)
+    end
+    if gethui then
+        local ok, h = pcall(gethui)
+        if ok and h and h:FindFirstChild(containerName) then
+            pcall(function() h[containerName]:Destroy() end)
+        end
+    end
+end
 
 local RemotesRoot = ReplicatedStorage:WaitForChild("Remotes", 15)
 if not RemotesRoot then
@@ -112,9 +118,6 @@ if not RemotesRoot then
     return
 end
 
--- ==========================================================================
--- MODULE RESOLUTION (OVERLAY_HUD, WEBHOOK, ADAPTER)
--- ==========================================================================
 local function loadModule(name)
     local env = (getfenv and getfenv()) or {}
     if type(env.require) == "function" and script and script.Parent then
@@ -129,7 +132,6 @@ local function loadModule(name)
     return nil
 end
 
-local OverlayHUD = loadModule("OverlayHUD") or loadModule("overlay_hud")
 local Webhook = loadModule("webhook") or {
     FormatMetrics = function(gems, spent, secrets, divines, bosses)
         return {
@@ -255,19 +257,15 @@ local function tapScreenCenter()
     return tapAt(math.floor(vp.X * 0.5), math.floor(vp.Y * 0.88))
 end
 
--- ==========================================================================
--- STATE & WEBHOOK DISPATCH
--- ==========================================================================
 local State = {
     Running = true,
-    Paused = true,
-    CurrentMode = "Paused",
+    Paused = false,
+    CurrentMode = "RaidIdle",
     ActiveRaidBoss = Config.Raid.BossId,
     ActiveRaidDiff = Config.Raid.StartDiff,
     RaidRetryAt = 0,
     RaidProbeRetryAt = 0,
     LastGearMaintAt = 0,
-    BackdropRef = nil,
 
     Gems = nil,
     GemsSpent = 0,
@@ -289,8 +287,6 @@ local State = {
     SummonSuccesses = 0,
     LastSummonStatus = "Idle",
     MatchedLimitedTab = "LimitedPage",
-    WebhookStatus = "Idle",
-    WebhookKind = "idle",
 }
 
 local WebhookTracker = {
@@ -300,8 +296,7 @@ local WebhookTracker = {
     StopSent = false,
 }
 
-local HudInstance = nil
-local Hooks -- Forward-declared
+local Hooks
 
 local function callHook(name, ...)
     local fn = Hooks and Hooks[name]
@@ -320,96 +315,34 @@ local function formatDefeatedBreakdown()
     return #parts > 0 and table.concat(parts, ", ") or "none"
 end
 
-local function pushHudState()
-    if not HudInstance or type(HudInstance.Update) ~= "function" then return end
-    local label = (Config.Raid.BossLabels and Config.Raid.BossLabels[State.ActiveRaidBoss]) or State.ActiveRaidBoss
-    local diffMeta = (Config.Raid.BossDifficulties
-        and Config.Raid.BossDifficulties[State.ActiveRaidBoss]
-        and Config.Raid.BossDifficulties[State.ActiveRaidBoss][State.ActiveRaidDiff])
-        or { name = "NORMAL", recPower = 30000 }
-
-    pcall(function()
-        HudInstance:Update({
-            mode = State.CurrentMode,
-            bossProgress = string.format("%s D%d (%s)", label, State.ActiveRaidDiff, diffMeta.name),
-            gems = State.Gems or 0,
-            summons = State.SummonSuccesses,
-            isRunning = State.Running and not State.Paused,
-            renderSaver = Config.Render and Config.Render.Disable3DRendering == true,
-            autoSummon = Config.Summon and Config.Summon.AutoSummon == true,
-            webhookUrl = Config.Webhook and Config.Webhook.Url or "",
-            webhookStatus = State.WebhookStatus,
-            webhookKind = State.WebhookKind,
-        })
-    end)
-end
-
-local function dispatchWebhook(kind, title, description, fields, dedupeKey, cooldownSec, onResult)
+local function dispatchWebhook(kind, title, description, fields, dedupeKey, cooldownSec)
     local wCfg = Config.Webhook
-    if not wCfg or wCfg.Enabled == false then
-        if onResult then onResult(false, "disabled") end
-        return
-    end
+    if not wCfg or wCfg.Enabled == false then return end
     local url = wCfg.Url
-    if type(url) ~= "string" or url == "" then
-        if onResult then onResult(false, "missing_url") end
-        return
-    end
+    if type(url) ~= "string" or url == "" then return end
 
     local now = os.clock()
     local key = dedupeKey or kind
     local cd = cooldownSec or wCfg.CooldownSec or 10
-    if cd > 0 and (now - (WebhookTracker.LastSentByKey[key] or 0)) < cd then
-        if onResult then onResult(false, "cooldown") end
-        return
-    end
+    if cd > 0 and (now - (WebhookTracker.LastSentByKey[key] or 0)) < cd then return end
     WebhookTracker.LastSentByKey[key] = now
-
-    State.WebhookKind = "sending"
-    State.WebhookStatus = "Sending..."
-    pushHudState()
 
     task.spawn(function()
         local ok, err = pcall(function()
             return Webhook.Send(Adapter, url, kind, title, description, fields)
         end)
         if not ok then
-            State.WebhookKind = "error"
-            State.WebhookStatus = "Error: " .. tostring(err)
             warn("[Webhook] pcall error: " .. tostring(err))
-            pushHudState()
-            if onResult then onResult(false, tostring(err)) end
         elseif err then
-            State.WebhookKind = "error"
-            State.WebhookStatus = "Rejected: " .. tostring(err)
             warn("[Webhook] send failed: " .. tostring(err))
-            pushHudState()
-            if onResult then onResult(false, tostring(err)) end
-        else
-            State.WebhookKind = "ok"
-            State.WebhookStatus = "Sent (OK)"
-            pushHudState()
-            if onResult then onResult(true, nil) end
         end
     end)
-end
-
-local function notifySessionStart()
-    dispatchWebhook(
-        "session_start",
-        "Kaitun Session Started",
-        string.format("Boss: `%s` (D%d) | Min Gems Gate: `%s`", State.ActiveRaidBoss, State.ActiveRaidDiff, tostring(Config.Summon.MinGemsToSummon)),
-        Webhook.FormatMetrics(State.Gems, State.GemsSpent, State.Secrets, State.Divines, State.BossesDefeated),
-        "session_start",
-        0
-    )
 end
 
 local function setMode(nextMode)
     if State.CurrentMode == nextMode then return end
     local prev = State.CurrentMode
     State.CurrentMode = nextMode
-    pushHudState()
     dispatchWebhook(
         "mode_switch",
         "Mode Switched",
@@ -488,9 +421,6 @@ local function recordBossDefeated(bossId, diff)
     checkMilestones()
 end
 
--- ==========================================================================
--- SNAPSHOT-WIRED HOOKS, SUMMON REVEAL SKIPPER & GEAR +5 OPTIMIZER
--- ==========================================================================
 local GEM_BLOCKLIST = {
     "tiermenu", "price", "pity", "moonkaitunoverlay",
     "battlestatspanel", "headdps", "dps", "damage", "dmg", "wave", "timer", "hp", "health", "kill"
@@ -977,288 +907,14 @@ Hooks = {
     end,
 }
 
-local function ensureBackdrop()
-    if State.BackdropRef and State.BackdropRef.Parent then
-        return State.BackdropRef
-    end
-    local targets = {}
-    if gethui then
-        local ok, h = pcall(gethui)
-        if ok and h then table.insert(targets, h) end
-    end
-    local pg = LocalPlayer:FindFirstChild("PlayerGui")
-    if pg then table.insert(targets, pg) end
-
-    for _, parentGui in ipairs(targets) do
-        local ok, gui = pcall(function()
-            local existing = parentGui:FindFirstChild("KaitunRenderBackdrop")
-            if existing then existing:Destroy() end
-            local sg = Instance.new("ScreenGui")
-            sg.Name = "KaitunRenderBackdrop"
-            sg.ResetOnSpawn = false
-            sg.IgnoreGuiInset = true
-            sg.DisplayOrder = 9990
-            sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-            sg.Parent = parentGui
-
-            local bg = Instance.new("Frame")
-            bg.Name = "Void"
-            bg.Size = UDim2.fromScale(1, 1)
-            bg.BackgroundColor3 = Color3.fromHex("#05070C")
-            bg.BorderSizePixel = 0
-            bg.Active = false
-            bg.Parent = sg
-            return sg
-        end)
-        if ok and gui then
-            State.BackdropRef = gui
-            return gui
-        end
-    end
-    return nil
-end
-
-local function applyRenderMode()
-    local rCfg = Config.Render or {}
-    local disabled = rCfg.Disable3DRendering == true
-    if type(setfpscap) == "function" then
-        pcall(setfpscap, disabled and 15 or 60)
-    end
-    pcall(function()
-        if RunService.Set3dRenderingEnabled then
-            RunService:Set3dRenderingEnabled(not disabled)
-        end
-    end)
-    local backdrop = ensureBackdrop()
-    if backdrop then
-        backdrop.Enabled = disabled and (rCfg.BlankVoid ~= false)
-    end
-end
-
--- ==========================================================================
--- FALLBACK HUD + MOUNT OVERLAY_HUD & BOOT
--- ==========================================================================
-local function createFallbackHud(parentGui, callbacks)
-    local existing = parentGui:FindFirstChild("OverlayHUDGui")
-    if existing then existing:Destroy() end
-
-    local gui = Instance.new("ScreenGui")
-    gui.Name = "OverlayHUDGui"
-    gui.ResetOnSpawn = false
-    gui.IgnoreGuiInset = true
-    gui.DisplayOrder = 9999
-    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-    gui.Parent = parentGui
-
-    local frame = Instance.new("Frame")
-    frame.Name = "FallbackHUD"
-    frame.AnchorPoint = Vector2.new(0.5, 0)
-    frame.Position = UDim2.new(0.5, 0, 0, 14)
-    frame.Size = UDim2.new(0, 420, 0, 168)
-    frame.BackgroundColor3 = Color3.fromHex("#0E1117")
-    frame.BorderSizePixel = 0
-    frame.Parent = gui
-
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 10)
-    corner.Parent = frame
-
-    local scale = Instance.new("UIScale")
-    scale.Name = "ResponsiveScale"
-    scale.Parent = frame
-
-    local function syncScale()
-        local cam = workspace.CurrentCamera
-        local vp = cam and cam.ViewportSize or Vector2.new(720, 1280)
-        local isPortrait = vp.X < 640 or (vp.X / math.max(1, vp.Y)) < 1.15
-        frame.Size = isPortrait and UDim2.new(0, 360, 0, 196) or UDim2.new(0, 520, 0, 152)
-        local sx = (vp.X * 0.92) / frame.Size.X.Offset
-        local sy = (vp.Y * 0.45) / frame.Size.Y.Offset
-        scale.Scale = math.clamp(math.min(sx, sy, 1.15), 0.55, 1.15)
-    end
-    syncScale()
-
-    local cam = workspace.CurrentCamera
-    if cam then
-        cam:GetPropertyChangedSignal("ViewportSize"):Connect(syncScale)
-    end
-
-    local status = Instance.new("TextLabel")
-    status.Size = UDim2.new(1, -16, 0, 44)
-    status.Position = UDim2.new(0, 8, 0, 8)
-    status.BackgroundTransparency = 1
-    status.Font = Enum.Font.GothamBold
-    status.TextSize = 12
-    status.TextColor3 = Color3.fromHex("#F3F4F6")
-    status.TextXAlignment = Enum.TextXAlignment.Left
-    status.TextWrapped = true
-    status.Text = "APL v9.4.5 (Fallback HUD) • Initializing..."
-    status.Parent = frame
-
-    local urlBox = Instance.new("TextBox")
-    urlBox.Size = UDim2.new(1, -104, 0, 30)
-    urlBox.Position = UDim2.new(0, 8, 0, 58)
-    urlBox.BackgroundColor3 = Color3.fromHex("#161B26")
-    urlBox.TextColor3 = Color3.fromHex("#F3F4F6")
-    urlBox.PlaceholderText = "Paste Discord Webhook URL..."
-    urlBox.Text = ""
-    urlBox.TextSize = 11
-    urlBox.ClearTextOnFocus = false
-    urlBox.Parent = frame
-
-    local testBtn = Instance.new("TextButton")
-    testBtn.Size = UDim2.new(0, 82, 0, 30)
-    testBtn.Position = UDim2.new(1, -90, 0, 58)
-    testBtn.BackgroundColor3 = Color3.fromHex("#3B82F6")
-    testBtn.TextColor3 = Color3.fromHex("#FFFFFF")
-    testBtn.Font = Enum.Font.GothamBold
-    testBtn.TextSize = 11
-    testBtn.Text = "TEST HOOK"
-    testBtn.Parent = frame
-
-    local running = false
-    local renderSaver = Config.Render and Config.Render.Disable3DRendering == true
-    local autoSummon = Config.Summon and Config.Summon.AutoSummon == true
-
-    local function makeBtn(label, xScale, xOff, onClick)
-        local b = Instance.new("TextButton")
-        b.Size = UDim2.new(0.32, -6, 0, 34)
-        b.Position = UDim2.new(xScale, xOff, 0, 98)
-        b.BackgroundColor3 = Color3.fromHex("#1E2534")
-        b.TextColor3 = Color3.fromHex("#F3F4F6")
-        b.Font = Enum.Font.GothamSemibold
-        b.TextSize = 11
-        b.Text = label
-        b.Parent = frame
-        b.Activated:Connect(function() onClick(b) end)
-        return b
-    end
-
-    local startBtn = makeBtn("Start", 0, 8, function(b)
-        running = not running
-        b.Text = running and "Pause" or "Start"
-        if callbacks.onToggleStartStop then callbacks.onToggleStartStop(running) end
-    end)
-
-    local renderBtn = makeBtn(renderSaver and "Render: OFF" or "Render: ON", 0.33, 6, function(b)
-        renderSaver = not renderSaver
-        b.Text = renderSaver and "Render: OFF" or "Render: ON"
-        if callbacks.onToggleRenderSaver then callbacks.onToggleRenderSaver(renderSaver) end
-    end)
-
-    local summonBtn = makeBtn(autoSummon and "Summon: ON" or "Summon: OFF", 0.66, 4, function(b)
-        autoSummon = not autoSummon
-        b.Text = autoSummon and "Summon: ON" or "Summon: OFF"
-        if callbacks.onToggleAutoSummon then callbacks.onToggleAutoSummon(autoSummon) end
-    end)
-
-    testBtn.Activated:Connect(function()
-        local url = (urlBox.Text or ""):match("^%s*(.-)%s*$") or ""
-        if callbacks.onSaveUrl then callbacks.onSaveUrl(url) end
-        if callbacks.onTestWebhook then callbacks.onTestWebhook(url) end
-    end)
-
-    return {
-        Update = function(_, s)
-            if type(s) ~= "table" then return end
-            if s.webhookUrl and s.webhookUrl ~= "" and urlBox.Text == "" then
-                urlBox.Text = s.webhookUrl
-            end
-            status.Text = string.format(
-                "Mode: %s | %s | Gems: %s | Hook: %s",
-                tostring(s.mode or "Idle"),
-                tostring(s.bossProgress or ""),
-                tostring(s.gems or 0),
-                tostring(s.webhookStatus or "Idle")
-            )
-            if s.isRunning ~= nil then
-                running = s.isRunning == true
-                startBtn.Text = running and "Pause" or "Start"
-            end
-            if s.renderSaver ~= nil then
-                renderSaver = s.renderSaver == true
-                renderBtn.Text = renderSaver and "Render: OFF" or "Render: ON"
-            end
-            if s.autoSummon ~= nil then
-                autoSummon = s.autoSummon == true
-                summonBtn.Text = autoSummon and "Summon: ON" or "Summon: OFF"
-            end
-        end,
-    }
-end
-
-local function mountHud()
-    local callbacks = {
-        onToggleStartStop = function(isRunning)
-            State.Running = true
-            State.Paused = not isRunning
-            setMode(State.Paused and "Paused" or "RaidIdle")
-            pushHudState()
-        end,
-        onToggleRenderSaver = function(isEnabled)
-            Config.Render.Disable3DRendering = isEnabled
-            applyRenderMode()
-            pushHudState()
-        end,
-        onToggleAutoSummon = function(isEnabled)
-            Config.Summon.AutoSummon = isEnabled
-            pushHudState()
-        end,
-        onSaveUrl = function(url)
-            Config.Webhook = Config.Webhook or {}
-            Config.Webhook.Enabled = true
-            Config.Webhook.Url = url
-            State.WebhookKind = url ~= "" and "saved" or "idle"
-            State.WebhookStatus = url ~= "" and "URL saved" or "URL cleared"
-            pushHudState()
-        end,
-        onTestWebhook = function(url)
-            Config.Webhook = Config.Webhook or {}
-            Config.Webhook.Enabled = true
-            Config.Webhook.Url = url
-            dispatchWebhook(
-                "session_start",
-                "Webhook Test Ping",
-                "Manual test from APL v9.4.5 HUD.",
-                Webhook.FormatMetrics(State.Gems, State.GemsSpent, State.Secrets, State.Divines, State.BossesDefeated),
-                "test_ping",
-                0
-            )
-        end,
-    }
-
-    local targets = {}
-    if gethui then
-        local ok, h = pcall(gethui)
-        if ok and h then table.insert(targets, h) end
-    end
-    local pg = LocalPlayer:FindFirstChild("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 10)
-    if pg then table.insert(targets, pg) end
-
-    if OverlayHUD and type(OverlayHUD.Mount) == "function" then
-        for _, parentGui in ipairs(targets) do
-            local ok, inst = pcall(OverlayHUD.Mount, parentGui, callbacks)
-            if ok and inst then
-                HudInstance = inst
-                pushHudState()
-                return
-            end
-        end
-    end
-
-    for _, parentGui in ipairs(targets) do
-        local ok, inst = pcall(createFallbackHud, parentGui, callbacks)
-        if ok and inst then
-            HudInstance = inst
-            pushHudState()
-            return
-        end
-    end
-end
-
-applyRenderMode()
-mountHud()
-notifySessionStart()
+dispatchWebhook(
+    "session_start",
+    "Kaitun Session Started",
+    string.format("Boss: `%s` (D%d) | Min Gems Gate: `%s`", State.ActiveRaidBoss, State.ActiveRaidDiff, tostring(Config.Summon.MinGemsToSummon)),
+    Webhook.FormatMetrics(State.Gems, State.GemsSpent, State.Secrets, State.Divines, State.BossesDefeated),
+    "session_start",
+    0
+)
 
 task.spawn(function()
     while State.Running do
@@ -1305,8 +961,6 @@ task.spawn(function()
                     pcall(Hooks.SummonBatch)
                 end
             end
-
-            pushHudState()
         end
         task.wait(Config.Summon.AutoSummonTick or 1.5)
     end
