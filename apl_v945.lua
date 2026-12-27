@@ -1,6 +1,6 @@
 -- ==========================================================================
 -- ANIME PIXEL LEGENDS - RAID-ONLY KAITUN (v9.4.5: GEAR +5 + 1M X50 GATE)
--- Adapter-wired controller with Webhook.Send() integration
+-- Full update: Adapter + Webhook.Send() + Hardened OverlayHUD + Summon/Gear
 -- ==========================================================================
 
 getgenv().KaitunConfig = getgenv().KaitunConfig or {
@@ -86,10 +86,10 @@ getgenv().KaitunConfig = getgenv().KaitunConfig or {
     },
     UI = {
         ShowStatsOverlay = true,
-        Width = 600,
-        Height = 400,
-        MinWidth = 260,
-        MinHeight = 160,
+        Width = 680,
+        Height = 416,
+        MinWidth = 320,
+        MinHeight = 200,
         MaxWidth = 760,
         MaxHeight = 540,
         UseLegacyDraggable = false,
@@ -113,7 +113,7 @@ if not RemotesRoot then
 end
 
 -- ==========================================================================
--- ADAPTER & WEBHOOK MODULE RESOLUTION (WITH SAFE FALLBACKS)
+-- MODULE RESOLUTION (OVERLAY_HUD, WEBHOOK, ADAPTER)
 -- ==========================================================================
 local function loadModule(name)
     local env = (getfenv and getfenv()) or {}
@@ -129,6 +129,7 @@ local function loadModule(name)
     return nil
 end
 
+local OverlayHUD = loadModule("OverlayHUD") or loadModule("overlay_hud")
 local Webhook = loadModule("webhook") or {
     FormatMetrics = function(gems, spent, secrets, divines, bosses)
         return {
@@ -144,10 +145,10 @@ local Webhook = loadModule("webhook") or {
             return false, "missing_webhook_url"
         end
         local colors = {
-            session_start = 0x3B82F6,
-            mode_switch   = 0x6366F1,
-            rare_drop     = 0xEC4899,
-            milestone     = 0x10B981,
+            session_start  = 0x3B82F6,
+            mode_switch    = 0x6366F1,
+            rare_drop      = 0xEC4899,
+            milestone      = 0x10B981,
             threshold_stop = 0xF59E0B,
         }
         local body = {
@@ -169,9 +170,7 @@ local Webhook = loadModule("webhook") or {
 local function resolveHttpRequest()
     local env = (getfenv and getfenv()) or {}
     for _, name in ipairs({ "http_request", "request" }) do
-        if type(env[name]) == "function" then
-            return env[name]
-        end
+        if type(env[name]) == "function" then return env[name] end
     end
     if type(env.syn) == "table" and type(env.syn.request) == "function" then
         return env.syn.request
@@ -191,22 +190,17 @@ local Adapter = {
                     Body = jsonBody,
                 })
             end)
-            if not ok then
-                return false, tostring(res)
-            end
+            if not ok then return false, tostring(res) end
             local code = (type(res) == "table" and (res.StatusCode or res.Status or 200)) or 200
             if type(code) == "number" and (code < 200 or code >= 300) then
                 return false, "http_" .. tostring(code)
             end
             return true, nil
         end
-
         local okHttp, errHttp = pcall(function()
             HttpService:PostAsync(url, jsonBody, Enum.HttpContentType.ApplicationJson, false)
         end)
-        if not okHttp then
-            return false, tostring(errHttp)
-        end
+        if not okHttp then return false, tostring(errHttp) end
         return true, nil
     end,
 }
@@ -221,12 +215,6 @@ local function safeFire(name, ...)
     return pcall(r.FireServer, r, ...)
 end
 
-local function safeInvoke(name, ...)
-    local r = getRemote(name)
-    if not r or not r:IsA("RemoteFunction") then return false, "missing_func" end
-    return pcall(r.InvokeServer, r, ...)
-end
-
 local function fireGuiClick(inst)
     if not inst then return false end
     local target = inst
@@ -234,7 +222,6 @@ local function fireGuiClick(inst)
         target = inst:FindFirstAncestorWhichIsA("GuiButton") or inst.Parent
     end
     if not target then return false end
-
     local fired = false
     for _, sigName in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
         local ok, sig = pcall(function() return target[sigName] end)
@@ -253,11 +240,8 @@ local function fireGuiClick(inst)
     return fired
 end
 
-local function tapScreenCenter()
+local function tapAt(x, y)
     if not VirtualInputManager then return false end
-    local cam = workspace.CurrentCamera
-    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
-    local x, y = math.floor(vp.X * 0.5), math.floor(vp.Y * 0.88)
     return pcall(function()
         VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
         task.wait(0.05)
@@ -265,26 +249,28 @@ local function tapScreenCenter()
     end)
 end
 
+local function tapScreenCenter()
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+    return tapAt(math.floor(vp.X * 0.5), math.floor(vp.Y * 0.88))
+end
+
 -- ==========================================================================
--- STATE & COUNTERS
+-- STATE & WEBHOOK DISPATCH
 -- ==========================================================================
 local State = {
     Running = true,
     Paused = false,
-    Minimized = false,
     CurrentMode = "RaidIdle",
     ActiveRaidBoss = Config.Raid.BossId,
     ActiveRaidDiff = Config.Raid.StartDiff,
     RaidRetryAt = 0,
     RaidProbeRetryAt = 0,
-    CurrentRaidDiff = Config.Raid.StartDiff,
-    LastMaintAt = 0,
     LastGearMaintAt = 0,
     BackdropRef = nil,
 
     Gems = nil,
     GemsSpent = 0,
-    SpentIsEstimate = false,
     LastObservedGems = nil,
     Secrets = 0,
     Divines = 0,
@@ -299,11 +285,12 @@ local State = {
 
     SummonBusy = false,
     SummonBusySince = 0,
-    SummonGateUnlocked = false,
     SummonAttempts = 0,
     SummonSuccesses = 0,
     LastSummonStatus = "Idle",
     MatchedLimitedTab = "LimitedPage",
+    WebhookStatus = "Idle",
+    WebhookKind = "idle",
 }
 
 local WebhookTracker = {
@@ -313,7 +300,8 @@ local WebhookTracker = {
     StopSent = false,
 }
 
-local Hooks -- Forward-declared for callHook safety
+local HudInstance = nil
+local Hooks -- Forward-declared
 
 local function callHook(name, ...)
     local fn = Hooks and Hooks[name]
@@ -332,28 +320,76 @@ local function formatDefeatedBreakdown()
     return #parts > 0 and table.concat(parts, ", ") or "none"
 end
 
-local function dispatchWebhook(kind, title, description, fields, dedupeKey, cooldownSec)
+local function pushHudState()
+    if not HudInstance or type(HudInstance.Update) ~= "function" then return end
+    local label = (Config.Raid.BossLabels and Config.Raid.BossLabels[State.ActiveRaidBoss]) or State.ActiveRaidBoss
+    local diffMeta = (Config.Raid.BossDifficulties
+        and Config.Raid.BossDifficulties[State.ActiveRaidBoss]
+        and Config.Raid.BossDifficulties[State.ActiveRaidBoss][State.ActiveRaidDiff])
+        or { name = "NORMAL", recPower = 30000 }
+
+    pcall(function()
+        HudInstance:Update({
+            mode = State.CurrentMode,
+            bossProgress = string.format("%s D%d (%s)", label, State.ActiveRaidDiff, diffMeta.name),
+            gems = State.Gems or 0,
+            summons = State.SummonSuccesses,
+            isRunning = State.Running and not State.Paused,
+            renderSaver = Config.Render and Config.Render.Disable3DRendering == true,
+            autoSummon = Config.Summon and Config.Summon.AutoSummon == true,
+            webhookUrl = Config.Webhook and Config.Webhook.Url or "",
+            webhookStatus = State.WebhookStatus,
+            webhookKind = State.WebhookKind,
+        })
+    end)
+end
+
+local function dispatchWebhook(kind, title, description, fields, dedupeKey, cooldownSec, onResult)
     local wCfg = Config.Webhook
-    if not wCfg or wCfg.Enabled == false then return end
+    if not wCfg or wCfg.Enabled == false then
+        if onResult then onResult(false, "disabled") end
+        return
+    end
     local url = wCfg.Url
-    if type(url) ~= "string" or url == "" then return end
+    if type(url) ~= "string" or url == "" then
+        if onResult then onResult(false, "missing_url") end
+        return
+    end
 
     local now = os.clock()
     local key = dedupeKey or kind
     local cd = cooldownSec or wCfg.CooldownSec or 10
     if cd > 0 and (now - (WebhookTracker.LastSentByKey[key] or 0)) < cd then
+        if onResult then onResult(false, "cooldown") end
         return
     end
     WebhookTracker.LastSentByKey[key] = now
+
+    State.WebhookKind = "sending"
+    State.WebhookStatus = "Sending..."
+    pushHudState()
 
     task.spawn(function()
         local ok, err = pcall(function()
             return Webhook.Send(Adapter, url, kind, title, description, fields)
         end)
         if not ok then
+            State.WebhookKind = "error"
+            State.WebhookStatus = "Error: " .. tostring(err)
             warn("[Webhook] pcall error: " .. tostring(err))
+            pushHudState()
+            if onResult then onResult(false, tostring(err)) end
         elseif err then
+            State.WebhookKind = "error"
+            State.WebhookStatus = "Rejected: " .. tostring(err)
             warn("[Webhook] send failed: " .. tostring(err))
+            pushHudState()
+            if onResult then onResult(false, tostring(err)) end
+        else
+            State.WebhookKind = "ok"
+            State.WebhookStatus = "Sent (OK)"
+            pushHudState()
+            if onResult then onResult(true, nil) end
         end
     end)
 end
@@ -373,6 +409,7 @@ local function setMode(nextMode)
     if State.CurrentMode == nextMode then return end
     local prev = State.CurrentMode
     State.CurrentMode = nextMode
+    pushHudState()
     dispatchWebhook(
         "mode_switch",
         "Mode Switched",
@@ -420,7 +457,6 @@ local function stopForThreshold(reason)
     State.Running = false
     State.Paused = true
     setMode("Stopped")
-
     if not WebhookTracker.StopSent then
         WebhookTracker.StopSent = true
         dispatchWebhook(
@@ -438,7 +474,6 @@ local function syncGemDelta(currentGems)
     if type(currentGems) ~= "number" then return end
     if State.LastObservedGems ~= nil and currentGems < State.LastObservedGems then
         State.GemsSpent += (State.LastObservedGems - currentGems)
-        State.SpentIsEstimate = false
     end
     State.Gems = currentGems
     State.LastObservedGems = currentGems
@@ -455,7 +490,6 @@ local function recordDropRarity(rarity, itemId)
     else
         return
     end
-
     dispatchWebhook(
         "rare_drop",
         "Rare Drop Acquired",
@@ -474,45 +508,8 @@ local function recordBossDefeated(bossId, diff)
     checkMilestones()
 end
 
-local function stopLocalAnimations()
-    local char = LocalPlayer.Character
-    if not char then return end
-    local humanoid = char:FindFirstChildOfClass("Humanoid")
-    local animator = humanoid and humanoid:FindFirstChildOfClass("Animator")
-    if animator then
-        for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
-            pcall(function() track:Stop(0) end)
-        end
-    end
-end
-
-local function applyRenderMode()
-    local rCfg = Config.Render or {}
-    if type(setfpscap) == "function" then
-        pcall(setfpscap, rCfg.Disable3DRendering and 15 or 60)
-    end
-    pcall(function()
-        if RunService.Set3dRenderingEnabled then
-            RunService:Set3dRenderingEnabled(not rCfg.Disable3DRendering)
-        end
-    end)
-    if State.BackdropRef then
-        State.BackdropRef.Visible = (rCfg.BlankVoid == true)
-    end
-    if rCfg.DisableAnimations then
-        stopLocalAnimations()
-    end
-end
-
-LocalPlayer.CharacterAdded:Connect(function()
-    task.wait(0.5)
-    if Config.Render and Config.Render.DisableAnimations then
-        stopLocalAnimations()
-    end
-end)
-
 -- ==========================================================================
--- SNAPSHOT-WIRED HOOKS & GEAR HELPERS
+-- SNAPSHOT-WIRED HOOKS, SUMMON REVEAL SKIPPER & GEAR +5 OPTIMIZER
 -- ==========================================================================
 local GEM_BLOCKLIST = {
     "tiermenu", "price", "pity", "moonkaitunoverlay",
@@ -557,12 +554,146 @@ local function parseNumberText(str)
 end
 
 local function isGuiVisibleChain(inst)
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
     local cur = inst
-    while cur and cur ~= LocalPlayer:FindFirstChild("PlayerGui") do
+    while cur and cur ~= pg do
         if cur:IsA("GuiObject") and not cur.Visible then return false end
         cur = cur.Parent
     end
     return true
+end
+
+local function resolveBannerPage()
+    local focus = Config.Summon.LimitedFocus or "MASK_REAPERS"
+    if focus == "FEATURED" then
+        Config.Summon.BannerPage = "FeaturedPage"
+        return "FeaturedPage"
+    end
+    Config.Summon.BannerPage = "LimitedPage"
+    return "LimitedPage"
+end
+
+local function selectMaskOrReaperSubTab(rollPanel, limitedPage)
+    if Config.Summon.LimitedFocus ~= "MASK_REAPERS" then
+        State.MatchedLimitedTab = "LimitedPage"
+        return limitedPage
+    end
+    local keywords = Config.Summon.TargetKeywords or { "mask", "reaper", "reapers", "scythemaster" }
+    for _, root in ipairs({ limitedPage, rollPanel }) do
+        if root then
+            for _, d in ipairs(root:GetDescendants()) do
+                if d:IsA("TextButton") or d:IsA("TextLabel") then
+                    local txt = string.lower(d.Name .. " " .. d.Text)
+                    for _, kw in ipairs(keywords) do
+                        if string.find(txt, kw, 1, true) then
+                            fireGuiClick(d)
+                            State.MatchedLimitedTab = d.Name
+                            local pageCandidate = d:FindFirstAncestorWhichIsA("Frame")
+                            if pageCandidate and pageCandidate:FindFirstChild("Pull10") then
+                                return pageCandidate
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    State.MatchedLimitedTab = "LimitedPage"
+    return limitedPage
+end
+
+local function isSummonRevealActive()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if not pg then return false, nil end
+    for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible and isGuiVisibleChain(d) then
+            local full = string.lower(d:GetFullName())
+            if not full:find("moonkaitunoverlay") and not full:find("overlayhudgui") and not full:find("roll.panel") then
+                local t = string.lower(d.Text or "")
+                if t:find("tap for next", 1, true)
+                    or t:find("tap to close", 1, true)
+                    or t:find("new fighter", 1, true) then
+                    return true, d
+                end
+            end
+        end
+    end
+    return false, nil
+end
+
+local function stepSkipSummonPrompt(promptObj)
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local skipPath = Config.Summon and Config.Summon.SkipButtonPath
+    if pg and type(skipPath) == "string" and skipPath ~= "" then
+        local node = resolveByDotPath(pg, skipPath)
+        if node and node:IsA("GuiObject") and node.Visible and isGuiVisibleChain(node) and fireGuiClick(node) then
+            return true
+        end
+    end
+    if pg then
+        for _, d in ipairs(pg:GetDescendants()) do
+            if (d:IsA("TextButton") or d:IsA("ImageButton")) and d.Visible and isGuiVisibleChain(d) then
+                local full = string.lower(d:GetFullName())
+                if not full:find("moonkaitunoverlay") and not full:find("overlayhudgui") and not full:find("roll.panel") then
+                    local n = string.lower(d.Name)
+                    local t = d:IsA("TextButton") and string.lower(d.Text or "") or ""
+                    if n:find("skip") or t:find("skip") or t:find("tap to close") or t:find("tap for next") then
+                        if fireGuiClick(d) then return true end
+                    end
+                end
+            end
+        end
+    end
+    if promptObj and fireGuiClick(promptObj) then return true end
+    return tapScreenCenter()
+end
+
+local function waitForSummonFinish()
+    local start = os.clock()
+    local deadline = start + (Config.Summon.MaxSkipWaitSeconds or 6)
+    local stallLimit = Config.Summon.StallTimeoutSeconds or 3
+    local lastPromptText = nil
+    local lastChangeAt = start
+    task.wait(0.5)
+    while os.clock() < deadline do
+        local active, promptObj = isSummonRevealActive()
+        if not active then return true end
+        local curText = promptObj and (promptObj.Text or "") or ""
+        if curText ~= lastPromptText then
+            lastPromptText = curText
+            lastChangeAt = os.clock()
+        elseif (os.clock() - lastChangeAt) >= stallLimit then
+            return false
+        end
+        State.LastSummonStatus = "Skipping reveal..."
+        if Config.Summon.SkipAnimation ~= false then
+            stepSkipSummonPrompt(promptObj)
+        end
+        task.wait(0.35)
+    end
+    return false
+end
+
+local function findPullButton(pageNode, batch)
+    if not pageNode then return nil end
+    local pullName = "Pull" .. tostring(batch)
+    local pullNode = pageNode:FindFirstChild(pullName, true)
+    if pullNode then
+        if pullNode:IsA("GuiButton") then return pullNode end
+        local btn = pullNode:FindFirstChildWhichIsA("GuiButton", true)
+        if btn then return btn end
+        local anc = pullNode:FindFirstAncestorWhichIsA("GuiButton")
+        if anc then return anc end
+    end
+    for _, d in ipairs(pageNode:GetDescendants()) do
+        if d:IsA("GuiButton") and d.Visible then
+            local n = string.lower(d.Name)
+            if n == string.lower(pullName) or n:find("pull" .. tostring(batch), 1, true) then
+                return d
+            end
+        end
+    end
+    return nil
 end
 
 local LiveGem = { BoundObj = nil, BoundConn = nil }
@@ -615,6 +746,20 @@ local function getEquippedUnitIds()
             end
         elseif type(attr) == "table" then
             for _, v in ipairs(attr) do push(v) end
+        end
+    end
+    local hud = getHud()
+    local roots = {
+        hud and hud:FindFirstChild("Team"),
+        hud and hud:FindFirstChild("Units"),
+        hud and hud:FindFirstChild("panel") and hud.panel:FindFirstChild("Team"),
+    }
+    for _, root in ipairs(roots) do
+        if root then
+            for _, d in ipairs(root:GetDescendants()) do
+                local uid = d:GetAttribute("UnitId") or d:GetAttribute("UUID") or d:GetAttribute("Guid") or d:GetAttribute("Slot")
+                if uid ~= nil then push(uid) end
+            end
         end
     end
     return ids
@@ -723,6 +868,86 @@ Hooks = {
         safeFire("Ready")
     end,
 
+    SummonBatch = function()
+        if State.SummonBusy then
+            if (os.clock() - State.SummonBusySince) > 8 then
+                State.SummonBusy = false
+            else
+                return
+            end
+        end
+
+        State.SummonBusy = true
+        State.SummonBusySince = os.clock()
+
+        local okRun, errRun = pcall(function()
+            if isSummonRevealActive() then
+                local cleared = waitForSummonFinish()
+                State.LastSummonStatus = cleared and "Cleared reveal" or "Reveal stalled"
+                return
+            end
+
+            State.SummonAttempts += 1
+            local batch = Config.Summon.BatchSize or 50
+            local pageName = resolveBannerPage()
+            local hud = getHud()
+            local rollPanel = hud and hud:FindFirstChild("Roll") and hud.Roll:FindFirstChild("panel")
+            local pageNode = rollPanel and rollPanel:FindFirstChild(pageName, true)
+
+            if pageName == "LimitedPage" and pageNode then
+                pageNode = selectMaskOrReaperSubTab(rollPanel, pageNode)
+            end
+
+            local pullBtn = findPullButton(pageNode or rollPanel, batch)
+            local beforeGems = callHook("GetGems")
+
+            if pullBtn then
+                local fired = fireGuiClick(pullBtn)
+                if not fired and pullBtn.AbsoluteSize.Magnitude > 0 then
+                    local pos = pullBtn.AbsolutePosition + (pullBtn.AbsoluteSize * 0.5)
+                    fired = tapAt(pos.X, pos.Y)
+                end
+                if fired then
+                    State.SummonSuccesses += 1
+                    State.LastSummonStatus = string.format("Clicked %s (x%d)", pullBtn.Name, batch)
+                    local finished = waitForSummonFinish()
+                    local afterGems = callHook("GetGems")
+                    if type(beforeGems) == "number" and type(afterGems) == "number" and afterGems < beforeGems then
+                        syncGemDelta(afterGems)
+                    end
+                    State.LastSummonStatus = finished and string.format("Done x%d", batch) or ("Done/NoReveal x" .. tostring(batch))
+                    return
+                end
+            end
+
+            local r = getRemote("Roll")
+            if r and r:IsA("RemoteFunction") then
+                local ok, res = pcall(r.InvokeServer, r, pageName, batch)
+                if ok then
+                    State.SummonSuccesses += 1
+                    State.LastSummonStatus = "RF OK (" .. tostring(res) .. ")"
+                    waitForSummonFinish()
+                    return
+                end
+            elseif r and r:IsA("RemoteEvent") then
+                local ok = pcall(r.FireServer, r, pageName, batch)
+                if ok then
+                    State.SummonSuccesses += 1
+                    State.LastSummonStatus = "RE Fired"
+                    waitForSummonFinish()
+                    return
+                end
+            end
+
+            State.LastSummonStatus = "x" .. tostring(batch) .. " button not found"
+        end)
+
+        State.SummonBusy = false
+        if not okRun then
+            State.LastSummonStatus = "Err: " .. tostring(errRun)
+        end
+    end,
+
     EquipBestGearForActiveUnits = function()
         local gCfg = Config.Gear or {}
         if gCfg.AutoEquipBestGear == false then return end
@@ -758,15 +983,86 @@ Hooks = {
                     end
                 end
             end
+        else
+            for step = 1, maxLv do
+                if invokeGearAction({ "UpgradeToMax", "Upgrade", "Enhance", "LevelUp" }, nil, step) then
+                    upgraded = true
+                    State.GearUpgrades += 1
+                else
+                    break
+                end
+            end
         end
-        State.LastGearStatus = upgraded and string.format("Upgraded up to +%d", maxLv) or "No eligible gear"
+        State.LastGearStatus = upgraded and string.format("Upgraded <= +%d", maxLv) or "No eligible gear"
     end,
 }
 
+local function applyRenderMode()
+    local rCfg = Config.Render or {}
+    if type(setfpscap) == "function" then
+        pcall(setfpscap, rCfg.Disable3DRendering and 15 or 60)
+    end
+    pcall(function()
+        if RunService.Set3dRenderingEnabled then
+            RunService:Set3dRenderingEnabled(not rCfg.Disable3DRendering)
+        end
+    end)
+    if State.BackdropRef then
+        State.BackdropRef.Visible = (rCfg.BlankVoid == true)
+    end
+end
+
 -- ==========================================================================
--- MAIN PROGRESSION LOOP
+-- MOUNT OVERLAY_HUD & BOOT
 -- ==========================================================================
+local function mountHud()
+    if not OverlayHUD or type(OverlayHUD.Mount) ~= "function" then
+        return
+    end
+    local parentGui = (gethui and gethui()) or LocalPlayer:WaitForChild("PlayerGui")
+    HudInstance = OverlayHUD.Mount(parentGui, {
+        onToggleStartStop = function(isRunning)
+            State.Running = true
+            State.Paused = not isRunning
+            setMode(if State.Paused then "Paused" else "RaidIdle")
+            pushHudState()
+        end,
+        onToggleRenderSaver = function(isEnabled)
+            Config.Render.Disable3DRendering = isEnabled
+            applyRenderMode()
+            pushHudState()
+        end,
+        onToggleAutoSummon = function(isEnabled)
+            Config.Summon.AutoSummon = isEnabled
+            pushHudState()
+        end,
+        onSaveUrl = function(url)
+            Config.Webhook = Config.Webhook or {}
+            Config.Webhook.Enabled = true
+            Config.Webhook.Url = url
+            State.WebhookKind = if url ~= "" then "saved" else "idle"
+            State.WebhookStatus = if url ~= "" then "URL saved" else "URL cleared"
+            pushHudState()
+        end,
+        onTestWebhook = function(url)
+            Config.Webhook = Config.Webhook or {}
+            Config.Webhook.Enabled = true
+            Config.Webhook.Url = url
+            dispatchWebhook(
+                "session_start",
+                "Webhook Test Ping",
+                "Manual test from APL v9.4.5 OverlayHUD.",
+                Webhook.FormatMetrics(State.Gems, State.GemsSpent, State.Secrets, State.Divines, State.BossesDefeated),
+                "test_ping",
+                0
+            )
+        end,
+    })
+    pushHudState()
+end
+
 applyRenderMode()
+mountHud()
 notifySessionStart()
 
 task.spawn(function()
@@ -780,36 +1076,43 @@ task.spawn(function()
                 pcall(Hooks.UpgradeEquippedGearToPlus5)
             end
 
-            local cleared = pcall(Hooks.IsRaidClearedVisible) and Hooks.IsRaidClearedVisible()
-            if cleared and not State.ClearLatch then
+            local okClear, cleared = pcall(Hooks.IsRaidClearedVisible)
+            if okClear and cleared and not State.ClearLatch then
                 State.ClearLatch = true
                 recordBossDefeated(State.ActiveRaidBoss, State.ActiveRaidDiff)
-            elseif not cleared then
+            elseif okClear and not cleared then
                 State.ClearLatch = false
             end
 
-            if Hooks.IsInRaid() then
-                Hooks.EnsureAutoRaid()
+            local okRaid, inRaid = pcall(Hooks.IsInRaid)
+            if okRaid and inRaid then
+                pcall(Hooks.EnsureAutoRaid)
                 setMode("Raid")
             elseif now >= (State.RaidRetryAt or 0) then
-                local power = Hooks.GetTeamPower()
+                local power = pcall(Hooks.GetTeamPower) and Hooks.GetTeamPower() or 0
                 local rec = getDiffMeta(State.ActiveRaidBoss, State.ActiveRaidDiff).recPower or math.huge
                 if power >= rec and Config.Raid.TransferToHigherDiff and State.ActiveRaidDiff < 3 then
                     State.ActiveRaidDiff += 1
                 end
-                Hooks.StartRaid(State.ActiveRaidBoss, State.ActiveRaidDiff)
+                pcall(Hooks.StartRaid, State.ActiveRaidBoss, State.ActiveRaidDiff)
             end
 
-            local gems = Hooks.GetGems() or State.Gems
+            local gems = pcall(Hooks.GetGems) and Hooks.GetGems() or State.Gems
             if type(gems) == "number" then
                 syncGemDelta(gems)
                 local batchCost = (Config.Summon.BatchGemCost and Config.Summon.BatchGemCost[Config.Summon.BatchSize]) or 50000
-                if not Config.Summon.StopOnlyWhenCantAffordBatch and gems < batchCost then
+                local meetsGate = (not Config.Summon.WaitForGemTarget) or (gems >= (Config.Summon.MinGemsToSummon or 1000000))
+                local canAfford = gems >= batchCost
+
+                if not Config.Summon.StopOnlyWhenCantAffordBatch and not canAfford then
                     stopForThreshold(string.format("Gems (%d) below batch cost (%d).", gems, batchCost))
+                elseif Config.Summon.AutoSummon and meetsGate and canAfford then
+                    pcall(Hooks.SummonBatch)
                 end
             end
-        end
 
+            pushHudState()
+        end
         task.wait(Config.Summon.AutoSummonTick or 1.5)
     end
 end)
