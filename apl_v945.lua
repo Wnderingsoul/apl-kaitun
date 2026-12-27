@@ -1,6 +1,6 @@
 -- ==========================================================================
--- ANIME PIXEL LEGENDS - RAID-ONLY KAITUN (v9.4.5: HEADLESS / NO OVERLAY)
--- Adapter + Webhook.Send() + Summon/Gear hooks (no fallback HUD/backdrop)
+-- ANIME PIXEL LEGENDS - RAID-ONLY KAITUN (v9.4.5: HEADLESS + LOGS)
+-- No fallback HUD/backdrop • Explicit console diagnostics • Webhook/Gear/Raid
 -- ==========================================================================
 
 getgenv().KaitunConfig = getgenv().KaitunConfig or {
@@ -98,9 +98,11 @@ local HttpService = game:GetService("HttpService")
 local VirtualInputManager = pcall(function() return game:GetService("VirtualInputManager") end) and game:GetService("VirtualInputManager") or nil
 local LocalPlayer = Players.LocalPlayer
 
--- Clean up any previously mounted overlay/backdrop instances
+print("[Kaitun] v9.4.5 headless boot starting...")
+
+-- Remove any previously mounted overlay or void backdrop
 for _, containerName in ipairs({ "OverlayHUDGui", "KaitunRenderBackdrop" }) do
-    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
     if pg and pg:FindFirstChild(containerName) then
         pcall(function() pg[containerName]:Destroy() end)
     end
@@ -112,11 +114,12 @@ for _, containerName in ipairs({ "OverlayHUDGui", "KaitunRenderBackdrop" }) do
     end
 end
 
-local RemotesRoot = ReplicatedStorage:WaitForChild("Remotes", 15)
+local RemotesRoot = ReplicatedStorage:FindFirstChild("Remotes") or ReplicatedStorage:WaitForChild("Remotes", 15)
 if not RemotesRoot then
-    warn("[Kaitun] ReplicatedStorage.Remotes not found.")
+    warn("[Kaitun] ReplicatedStorage.Remotes not found after 15s.")
     return
 end
+print("[Kaitun] Remotes ready:", RemotesRoot:GetFullName())
 
 local function loadModule(name)
     local env = (getfenv and getfenv()) or {}
@@ -266,6 +269,7 @@ local State = {
     RaidRetryAt = 0,
     RaidProbeRetryAt = 0,
     LastGearMaintAt = 0,
+    LastStatusLogAt = 0,
 
     Gems = nil,
     GemsSpent = 0,
@@ -343,6 +347,7 @@ local function setMode(nextMode)
     if State.CurrentMode == nextMode then return end
     local prev = State.CurrentMode
     State.CurrentMode = nextMode
+    print(string.format("[Kaitun] Mode: %s -> %s", prev, nextMode))
     dispatchWebhook(
         "mode_switch",
         "Mode Switched",
@@ -920,6 +925,19 @@ task.spawn(function()
     while State.Running do
         if not State.Paused then
             local now = os.clock()
+
+            if (now - State.LastStatusLogAt) >= 30 then
+                State.LastStatusLogAt = now
+                print(string.format(
+                    "[Kaitun] Mode=%s | Boss=%s D%d | Gems=%s | Bosses=%d | Gear=%s",
+                    State.CurrentMode,
+                    State.ActiveRaidBoss,
+                    State.ActiveRaidDiff,
+                    tostring(State.Gems or "N/A"),
+                    State.BossesDefeated,
+                    State.LastGearStatus
+                ))
+            end
 
             if (now - State.LastGearMaintAt) >= (Config.Gear.GearMaintInterval or 15) then
                 State.LastGearMaintAt = now
