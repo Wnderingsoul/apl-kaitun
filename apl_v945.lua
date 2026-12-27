@@ -1,6 +1,6 @@
 -- ==========================================================================
 -- ANIME PIXEL LEGENDS - RAID-ONLY KAITUN (v9.4.5: CONSOLIDATED + OVERLAY)
--- Dual-parent KaitunOverlay • Explicit diagnostics • Webhook/Gear/Raid
+-- PlayerGui-first KaitunOverlay • Explicit diagnostics • Webhook/Gear/Raid
 -- ==========================================================================
 
 getgenv().KaitunConfig = getgenv().KaitunConfig or {
@@ -364,6 +364,17 @@ local function callHook(name, ...)
     return type(fn) == "function" and fn(...) or nil
 end
 
+local function resolveUiParent()
+    -- Prefer PlayerGui first so executor gethui() dimming/veils do not wash out KaitunOverlay
+    local pg = LocalPlayer and (LocalPlayer:FindFirstChild("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5))
+    if pg then return pg end
+    if gethui then
+        local ok, h = pcall(gethui)
+        if ok and h then return h end
+    end
+    return nil
+end
+
 Hooks = {
     GetTeamPower = function()
         local attr = LocalPlayer and (LocalPlayer:GetAttribute("Power") or LocalPlayer:GetAttribute("TeamPower"))
@@ -397,25 +408,51 @@ Hooks = {
         setMode("Raid")
         local now = os.clock()
         local probeCooldown = math.min(Config.Raid.FailCooldownSeconds or 3600, 15)
-        if now >= (State.RaidProbeRetryAt or 0) then
-            local raidFn = getRemote("Raid")
-            local hit = false
-            if raidFn and raidFn:IsA("RemoteFunction") then
-                for _, args in ipairs({
-                    { "Start", bossId, diff },
-                    { "Create", bossId, diff },
-                    { "Enter", bossId, diff },
-                    { bossId, diff },
-                }) do
-                    local ok, res = pcall(raidFn.InvokeServer, raidFn, table.unpack(args))
-                    if ok and res ~= nil then hit = true; break end
+
+        local candidates = {}
+        for _, inst in ipairs(RemotesRoot:GetDescendants()) do
+            if inst:IsA("RemoteFunction") or inst:IsA("RemoteEvent") then
+                local lower = string.lower(inst.Name)
+                if string.find(lower, "raid", 1, true) or string.find(lower, "boss", 1, true) or string.find(lower, "dungeon", 1, true) then
+                    table.insert(candidates, inst)
                 end
             end
+        end
+
+        local hit = false
+        if now >= (State.RaidProbeRetryAt or 0) then
+            for _, rem in ipairs(candidates) do
+                if rem:IsA("RemoteFunction") then
+                    for _, args in ipairs({
+                        { "Start", bossId, diff },
+                        { "Create", bossId, diff },
+                        { "Enter", bossId, diff },
+                        { bossId, diff },
+                    }) do
+                        local ok, res = pcall(rem.InvokeServer, rem, table.unpack(args))
+                        if ok and res ~= nil then hit = true; break end
+                    end
+                elseif rem:IsA("RemoteEvent") then
+                    for _, args in ipairs({
+                        { "Start", bossId, diff },
+                        { "Create", bossId, diff },
+                        { bossId, diff },
+                    }) do
+                        local ok = pcall(rem.FireServer, rem, table.unpack(args))
+                        if ok then hit = true; break end
+                    end
+                end
+                if hit then break end
+            end
+
             if not hit then
                 State.RaidProbeRetryAt = now + probeCooldown
                 State.RaidRetryAt = now + probeCooldown
                 setMode("RaidIdle")
-                State.LastSummonStatus = string.format("RaidProbe miss (%.0fs)", probeCooldown)
+                local names = {}
+                for _, c in ipairs(candidates) do table.insert(names, c.Name .. ":" .. c.ClassName) end
+                State.LastSummonStatus = "Raid remotes: " .. (#names > 0 and table.concat(names, ",") or "none")
+                warn("[Kaitun] StartRaid miss. Candidates:", State.LastSummonStatus)
             end
         end
         safeFire("Ready")
@@ -456,17 +493,9 @@ Hooks = {
 }
 
 -- ==========================================================================
--- KAITUN OVERLAY UI (Consolidated + Responsive Bottom Bar + 3D Fallback)
+-- KAITUN OVERLAY UI (Consolidated + Responsive Bottom Bar + 3D Lock Guard)
 -- ==========================================================================
 local OverlayApi = { Refresh = function() end, Destroy = function() end }
-
-local function resolveUiParent()
-    if gethui then
-        local ok, h = pcall(gethui)
-        if ok and h then return h end
-    end
-    return LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
-end
 
 local function mountKaitunOverlay()
     local parent = resolveUiParent()
@@ -499,7 +528,7 @@ local function mountKaitunOverlay()
     local sg = Instance.new("ScreenGui")
     sg.Name = "KaitunOverlay"
     sg.ResetOnSpawn = false
-    sg.DisplayOrder = 10000
+    sg.DisplayOrder = 2147483647
     sg.IgnoreGuiInset = true
     sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
     sg.Parent = parent
@@ -624,7 +653,7 @@ local function mountKaitunOverlay()
     local focusBtn = makeActionBtn("LIM-MR", 74)
     local batchBtn = makeActionBtn("x" .. tostring(Config.Summon.BatchSize or 50), 54)
     local sumBtn   = makeActionBtn("SUM: ON", 82)
-    local d3Btn    = makeActionBtn("3D: ON", 84)
+    local d3Btn    = makeActionBtn("3D: ON", 96)
     local bgBtn    = makeActionBtn("BG: OFF", 76)
     local dropsBtn = makeActionBtn("DROPS", 74)
     local rollBtn  = makeActionBtn("ROLL", 66)
@@ -650,7 +679,6 @@ local function mountKaitunOverlay()
     local d3Label = "3D: ON"
 
     local function syncBackdrop()
-        -- Only show the black cover when minimized with BG enabled so it never fogs the overlay
         backdrop.Visible = (not root.Visible) and bgCover
         bgBtn.Text = bgCover and "BG: ON" or "BG: OFF"
     end
@@ -663,7 +691,7 @@ local function mountKaitunOverlay()
         elseif ok then
             d3Label = "3D: OFF"
         else
-            d3Label = "3D: OFF(ERR)"
+            d3Label = "3D: LOCKED"
         end
         d3Btn.Text = d3Label
     end
