@@ -69,7 +69,7 @@ getgenv().KaitunConfig = getgenv().KaitunConfig or {
         GearMaintInterval = 15,
     },
     Render = {
-        Disable3DRendering = true,
+        Disable3DRendering = false,
         BlankVoid = true,
         DisableAnimations = true,
     },
@@ -260,8 +260,8 @@ end
 -- ==========================================================================
 local State = {
     Running = true,
-    Paused = false,
-    CurrentMode = "RaidIdle",
+    Paused = true,
+    CurrentMode = "Paused",
     ActiveRaidBoss = Config.Raid.BossId,
     ActiveRaidDiff = Config.Raid.StartDiff,
     RaidRetryAt = 0,
@@ -478,26 +478,6 @@ local function syncGemDelta(currentGems)
     State.Gems = currentGems
     State.LastObservedGems = currentGems
     checkMilestones()
-end
-
-local function recordDropRarity(rarity, itemId)
-    if type(rarity) ~= "string" then return end
-    local lower = string.lower(rarity)
-    if lower == "secret" then
-        State.Secrets += 1
-    elseif lower == "divine" then
-        State.Divines += 1
-    else
-        return
-    end
-    dispatchWebhook(
-        "rare_drop",
-        "Rare Drop Acquired",
-        string.format("**%s** (`%s`)", tostring(itemId or "Unknown"), string.upper(lower)),
-        Webhook.FormatMetrics(State.Gems, State.GemsSpent, State.Secrets, State.Divines, State.BossesDefeated),
-        "drop:" .. tostring(itemId or "item") .. ":" .. lower,
-        5
-    )
 end
 
 local function recordBossDefeated(bossId, diff)
@@ -997,18 +977,61 @@ Hooks = {
     end,
 }
 
+local function ensureBackdrop()
+    if State.BackdropRef and State.BackdropRef.Parent then
+        return State.BackdropRef
+    end
+    local targets = {}
+    if gethui then
+        local ok, h = pcall(gethui)
+        if ok and h then table.insert(targets, h) end
+    end
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if pg then table.insert(targets, pg) end
+
+    for _, parentGui in ipairs(targets) do
+        local ok, gui = pcall(function()
+            local existing = parentGui:FindFirstChild("KaitunRenderBackdrop")
+            if existing then existing:Destroy() end
+            local sg = Instance.new("ScreenGui")
+            sg.Name = "KaitunRenderBackdrop"
+            sg.ResetOnSpawn = false
+            sg.IgnoreGuiInset = true
+            sg.DisplayOrder = 9990
+            sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+            sg.Parent = parentGui
+
+            local bg = Instance.new("Frame")
+            bg.Name = "Void"
+            bg.Size = UDim2.fromScale(1, 1)
+            bg.BackgroundColor3 = Color3.fromHex("#05070C")
+            bg.BorderSizePixel = 0
+            bg.Active = false
+            bg.Parent = sg
+            return sg
+        end)
+        if ok and gui then
+            State.BackdropRef = gui
+            return gui
+        end
+    end
+    return nil
+end
+
 local function applyRenderMode()
     local rCfg = Config.Render or {}
+    local disabled = rCfg.Disable3DRendering == true
     if type(setfpscap) == "function" then
-        pcall(setfpscap, rCfg.Disable3DRendering and 15 or 60)
+        pcall(setfpscap, disabled and 15 or 60)
     end
     pcall(function()
         if RunService.Set3dRenderingEnabled then
-            RunService:Set3dRenderingEnabled(not rCfg.Disable3DRendering)
+            RunService:Set3dRenderingEnabled(not disabled)
         end
     end)
-    if State.BackdropRef then
-        State.BackdropRef.Visible = (rCfg.BlankVoid == true)
+    local backdrop = ensureBackdrop()
+    if backdrop then
+        backdrop.Enabled = disabled and (rCfg.BlankVoid ~= false)
     end
 end
 
@@ -1025,7 +1048,7 @@ local function createFallbackHud(parentGui, callbacks)
     gui.IgnoreGuiInset = true
     gui.DisplayOrder = 9999
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-    gui.Parent = gui.Parent or parentGui
+    gui.Parent = parentGui
 
     local frame = Instance.new("Frame")
     frame.Name = "FallbackHUD"
@@ -1077,7 +1100,8 @@ local function createFallbackHud(parentGui, callbacks)
     urlBox.Position = UDim2.new(0, 8, 0, 58)
     urlBox.BackgroundColor3 = Color3.fromHex("#161B26")
     urlBox.TextColor3 = Color3.fromHex("#F3F4F6")
-    urlBox.PlaceholderText = "Discord Webhook URL..."
+    urlBox.PlaceholderText = "Paste Discord Webhook URL..."
+    urlBox.Text = ""
     urlBox.TextSize = 11
     urlBox.ClearTextOnFocus = false
     urlBox.Parent = frame
@@ -1092,7 +1116,7 @@ local function createFallbackHud(parentGui, callbacks)
     testBtn.Text = "TEST HOOK"
     testBtn.Parent = frame
 
-    local running = true
+    local running = false
     local renderSaver = Config.Render and Config.Render.Disable3DRendering == true
     local autoSummon = Config.Summon and Config.Summon.AutoSummon == true
 
@@ -1110,7 +1134,7 @@ local function createFallbackHud(parentGui, callbacks)
         return b
     end
 
-    local startBtn = makeBtn("Pause", 0, 8, function(b)
+    local startBtn = makeBtn("Start", 0, 8, function(b)
         running = not running
         b.Text = running and "Pause" or "Start"
         if callbacks.onToggleStartStop then callbacks.onToggleStartStop(running) end
@@ -1150,6 +1174,14 @@ local function createFallbackHud(parentGui, callbacks)
             if s.isRunning ~= nil then
                 running = s.isRunning == true
                 startBtn.Text = running and "Pause" or "Start"
+            end
+            if s.renderSaver ~= nil then
+                renderSaver = s.renderSaver == true
+                renderBtn.Text = renderSaver and "Render: OFF" or "Render: ON"
+            end
+            if s.autoSummon ~= nil then
+                autoSummon = s.autoSummon == true
+                summonBtn.Text = autoSummon and "Summon: ON" or "Summon: OFF"
             end
         end,
     }
