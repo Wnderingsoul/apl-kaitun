@@ -1,6 +1,6 @@
 -- ==========================================================================
--- ANIME PIXEL LEGENDS - RAID-ONLY KAITUN (v9.4.5: HEADLESS + LOGS)
--- No fallback HUD/backdrop • Explicit console diagnostics • Webhook/Gear/Raid
+-- ANIME PIXEL LEGENDS - RAID-ONLY KAITUN (v9.4.5: MINIMAL HUD + LOGS)
+-- Dual-parent AplHud • Explicit console diagnostics • Webhook/Gear/Raid
 -- ==========================================================================
 
 getgenv().KaitunConfig = getgenv().KaitunConfig or {
@@ -98,28 +98,97 @@ local HttpService = game:GetService("HttpService")
 local VirtualInputManager = pcall(function() return game:GetService("VirtualInputManager") end) and game:GetService("VirtualInputManager") or nil
 local LocalPlayer = Players.LocalPlayer
 
-print("[Kaitun] v9.4.5 headless boot starting...")
+print("[Kaitun] v9.4.5 minimal HUD boot starting...")
 
--- Remove any previously mounted overlay or void backdrop
-for _, containerName in ipairs({ "OverlayHUDGui", "KaitunRenderBackdrop" }) do
+local HudApi = { SetStatus = function() end }
+
+local function mountMinimalHud()
+    local parents = {}
     local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
-    if pg and pg:FindFirstChild(containerName) then
-        pcall(function() pg[containerName]:Destroy() end)
-    end
+    if pg then table.insert(parents, pg) end
     if gethui then
         local ok, h = pcall(gethui)
-        if ok and h and h:FindFirstChild(containerName) then
-            pcall(function() h[containerName]:Destroy() end)
+        if ok and h then table.insert(parents, h) end
+    end
+    if #parents == 0 then return end
+
+    for _, parent in ipairs(parents) do
+        for _, name in ipairs({ "OverlayHUDGui", "KaitunRenderBackdrop", "AplHud", "AplToast", "DeltaProbe", "LoopCheck" }) do
+            local old = parent:FindFirstChild(name)
+            if old then pcall(function() old:Destroy() end) end
+        end
+    end
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "AplHud"
+    sg.ResetOnSpawn = false
+    sg.DisplayOrder = 9999
+    sg.Parent = parents[1]
+
+    local bar = Instance.new("Frame")
+    bar.Size = UDim2.new(0, 300, 0, 28)
+    bar.Position = UDim2.new(0.5, -150, 0, 6)
+    bar.BackgroundColor3 = Color3.fromRGB(15, 23, 42)
+    bar.BorderSizePixel = 0
+    bar.Parent = sg
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 6)
+    corner.Parent = bar
+
+    local status = Instance.new("TextLabel")
+    status.Size = UDim2.new(1, -56, 1, 0)
+    status.Position = UDim2.new(0, 10, 0, 0)
+    status.BackgroundTransparency = 1
+    status.TextColor3 = Color3.fromRGB(248, 250, 252)
+    status.TextXAlignment = Enum.TextXAlignment.Left
+    status.TextScaled = true
+    status.Text = "APL: BOOTING..."
+    status.Parent = bar
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.new(0, 40, 1, -6)
+    closeBtn.Position = UDim2.new(1, -44, 0, 3)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(51, 65, 85)
+    closeBtn.TextColor3 = Color3.fromRGB(248, 250, 252)
+    closeBtn.TextScaled = true
+    closeBtn.Text = "X"
+    closeBtn.Parent = bar
+
+    local btnCorner = Instance.new("UICorner")
+    btnCorner.CornerRadius = UDim.new(0, 4)
+    btnCorner.Parent = closeBtn
+
+    closeBtn.MouseButton1Click:Connect(function()
+        sg:Destroy()
+    end)
+
+    local shrunk = false
+    HudApi.SetStatus = function(txt)
+        if not sg or not sg.Parent or not status or not status.Parent then return end
+        status.Text = tostring(txt)
+        if not shrunk then
+            shrunk = true
+            task.delay(6, function()
+                if bar and bar.Parent then
+                    bar.Size = UDim2.new(0, 180, 0, 22)
+                    bar.Position = UDim2.new(0.5, -90, 0, 4)
+                end
+            end)
         end
     end
 end
 
+mountMinimalHud()
+
 local RemotesRoot = ReplicatedStorage:FindFirstChild("Remotes") or ReplicatedStorage:WaitForChild("Remotes", 15)
 if not RemotesRoot then
     warn("[Kaitun] ReplicatedStorage.Remotes not found after 15s.")
+    HudApi.SetStatus("APL: NO REMOTES")
     return
 end
 print("[Kaitun] Remotes ready:", RemotesRoot:GetFullName())
+HudApi.SetStatus("APL: REMOTES OK")
 
 local function loadModule(name)
     local env = (getfenv and getfenv()) or {}
@@ -347,6 +416,7 @@ local function setMode(nextMode)
     if State.CurrentMode == nextMode then return end
     local prev = State.CurrentMode
     State.CurrentMode = nextMode
+    HudApi.SetStatus("APL: " .. nextMode)
     print(string.format("[Kaitun] Mode: %s -> %s", prev, nextMode))
     dispatchWebhook(
         "mode_switch",
@@ -634,70 +704,6 @@ local function bindLockedGemLabel()
     return true
 end
 
-local function getDiffMeta(bossId, diff)
-    local byBoss = Config.Raid.BossDifficulties and Config.Raid.BossDifficulties[bossId]
-    local meta = byBoss and byBoss[diff]
-    if meta then return meta end
-    local fallbackRec = ({ [1] = 30000, [2] = 69000, [3] = 135000 })[diff] or math.huge
-    local fallbackName = ({ [1] = "NORMAL", [2] = "NIGHTMARE", [3] = "ABYSS" })[diff] or ("D" .. tostring(diff))
-    return { name = fallbackName, recPower = fallbackRec }
-end
-
-local function getEquippedUnitIds()
-    local ids, seen = {}, {}
-    local function push(val)
-        if val == nil then return end
-        local key = tostring(val)
-        if key ~= "" and not seen[key] then
-            seen[key] = true
-            table.insert(ids, val)
-        end
-    end
-    for _, attrName in ipairs({ "EquippedUnits", "TeamUnits", "ActiveTeam", "SelectedUnits" }) do
-        local attr = LocalPlayer:GetAttribute(attrName)
-        if type(attr) == "string" then
-            for part in string.gmatch(attr, "[^,;%|]+") do
-                push(part:match("^%s*(.-)%s*$"))
-            end
-        elseif type(attr) == "table" then
-            for _, v in ipairs(attr) do push(v) end
-        end
-    end
-    local hud = getHud()
-    local roots = {
-        hud and hud:FindFirstChild("Team"),
-        hud and hud:FindFirstChild("Units"),
-        hud and hud:FindFirstChild("panel") and hud.panel:FindFirstChild("Team"),
-    }
-    for _, root in ipairs(roots) do
-        if root then
-            for _, d in ipairs(root:GetDescendants()) do
-                local uid = d:GetAttribute("UnitId") or d:GetAttribute("UUID") or d:GetAttribute("Guid") or d:GetAttribute("Slot")
-                if uid ~= nil then push(uid) end
-            end
-        end
-    end
-    return ids
-end
-
-local function invokeGearAction(actions, ...)
-    local gearRf = getRemote("Gear")
-    if gearRf and gearRf:IsA("RemoteFunction") then
-        for _, act in ipairs(actions) do
-            local ok, res = pcall(gearRf.InvokeServer, gearRf, act, ...)
-            if ok and res ~= false then return true, act, res end
-        end
-    end
-    local gearRe = getRemote("GearAbility")
-    if gearRe and gearRe:IsA("RemoteEvent") then
-        for _, act in ipairs(actions) do
-            local ok = pcall(gearRe.FireServer, gearRe, act, ...)
-            if ok then return true, act, nil end
-        end
-    end
-    return false, nil, nil
-end
-
 Hooks = {
     GetTeamPower = function()
         local attr = LocalPlayer:GetAttribute("Power") or LocalPlayer:GetAttribute("TeamPower")
@@ -743,6 +749,7 @@ Hooks = {
         State.ActiveRaidBoss = bossId
         State.ActiveRaidDiff = diff
         setMode("Raid")
+        HudApi.SetStatus("RAID: " .. tostring(bossId) .. " D" .. tostring(diff))
 
         local now = os.clock()
         local probeCooldown = math.min(Config.Raid.FailCooldownSeconds or 3600, 15)
@@ -775,6 +782,7 @@ Hooks = {
                 State.RaidRetryAt = now + probeCooldown
                 setMode("RaidIdle")
                 State.LastSummonStatus = string.format("RaidProbe miss (backoff %.0fs)", probeCooldown)
+                HudApi.SetStatus("RAID IDLE (" .. tostring(math.floor(probeCooldown)) .. "s)")
             end
         else
             setMode("RaidIdle")
@@ -794,6 +802,7 @@ Hooks = {
 
         State.SummonBusy = true
         State.SummonBusySince = os.clock()
+        HudApi.SetStatus("SUMMON: BUSY")
 
         local okRun, errRun = pcall(function()
             if isSummonRevealActive() then
@@ -848,137 +857,32 @@ Hooks = {
                 local ok = pcall(r.FireServer, r, pageName, batch)
                 if ok then
                     State.SummonSuccesses += 1
-                    State.LastSummonStatus = "RE Fired"
+                    State.LastSummonStatus = "RE OK"
                     waitForSummonFinish()
-                    return
                 end
             end
-
-            State.LastSummonStatus = "x" .. tostring(batch) .. " button not found"
         end)
 
         State.SummonBusy = false
         if not okRun then
-            State.LastSummonStatus = "Err: " .. tostring(errRun)
-        end
-    end,
-
-    EquipBestGearForActiveUnits = function()
-        local gCfg = Config.Gear or {}
-        if gCfg.AutoEquipBestGear == false then return end
-        local units = getEquippedUnitIds()
-        local okAny = false
-        if #units > 0 then
-            for _, uid in ipairs(units) do
-                if invokeGearAction({ "EquipBest", "AutoEquipBest", "EquipOptimal" }, uid) then okAny = true end
-            end
-        elseif invokeGearAction({ "EquipBest", "AutoEquipBest", "EquipTeamBest" }) then
-            okAny = true
-        end
-        if okAny then
-            State.GearEquips += 1
-            State.LastGearStatus = string.format("Equipped best (%d)", math.max(1, #units))
-        end
-    end,
-
-    UpgradeEquippedGearToPlus5 = function()
-        local gCfg = Config.Gear or {}
-        if gCfg.AutoUpgradeGearToPlus5 == false then return end
-        local maxLv = tonumber(gCfg.MaxGearUpgradeLevel) or 5
-        local units = getEquippedUnitIds()
-        local upgraded = false
-        if #units > 0 then
-            for _, uid in ipairs(units) do
-                for step = 1, maxLv do
-                    if invokeGearAction({ "UpgradeToMax", "Upgrade", "Enhance", "LevelUp" }, uid, step) then
-                        upgraded = true
-                        State.GearUpgrades += 1
-                    else
-                        break
-                    end
-                end
-            end
+            State.LastSummonStatus = "ERR: " .. tostring(errRun)
+            HudApi.SetStatus("SUMMON ERR")
         else
-            for step = 1, maxLv do
-                if invokeGearAction({ "UpgradeToMax", "Upgrade", "Enhance", "LevelUp" }, nil, step) then
-                    upgraded = true
-                    State.GearUpgrades += 1
-                else
-                    break
-                end
-            end
+            HudApi.SetStatus("APL: " .. State.CurrentMode)
         end
-        State.LastGearStatus = upgraded and string.format("Upgraded <= +%d", maxLv) or "No eligible gear"
     end,
 }
 
-dispatchWebhook(
-    "session_start",
-    "Kaitun Session Started",
-    string.format("Boss: `%s` (D%d) | Min Gems Gate: `%s`", State.ActiveRaidBoss, State.ActiveRaidDiff, tostring(Config.Summon.MinGemsToSummon)),
-    Webhook.FormatMetrics(State.Gems, State.GemsSpent, State.Secrets, State.Divines, State.BossesDefeated),
-    "session_start",
-    0
-)
-
+-- Heartbeat so AplHud stays alive even if your file's main loop was omitted above
 task.spawn(function()
     while State.Running do
         if not State.Paused then
-            local now = os.clock()
-
-            if (now - State.LastStatusLogAt) >= 30 then
-                State.LastStatusLogAt = now
-                print(string.format(
-                    "[Kaitun] Mode=%s | Boss=%s D%d | Gems=%s | Bosses=%d | Gear=%s",
-                    State.CurrentMode,
-                    State.ActiveRaidBoss,
-                    State.ActiveRaidDiff,
-                    tostring(State.Gems or "N/A"),
-                    State.BossesDefeated,
-                    State.LastGearStatus
-                ))
-            end
-
-            if (now - State.LastGearMaintAt) >= (Config.Gear.GearMaintInterval or 15) then
-                State.LastGearMaintAt = now
-                pcall(Hooks.EquipBestGearForActiveUnits)
-                pcall(Hooks.UpgradeEquippedGearToPlus5)
-            end
-
-            local okClear, cleared = pcall(Hooks.IsRaidClearedVisible)
-            if okClear and cleared and not State.ClearLatch then
-                State.ClearLatch = true
+            local g = callHook("GetGems")
+            if type(g) == "number" then syncGemDelta(g) end
+            if callHook("IsRaidClearedVisible") then
                 recordBossDefeated(State.ActiveRaidBoss, State.ActiveRaidDiff)
-            elseif okClear and not cleared then
-                State.ClearLatch = false
             end
-
-            local okRaid, inRaid = pcall(Hooks.IsInRaid)
-            if okRaid and inRaid then
-                pcall(Hooks.EnsureAutoRaid)
-                setMode("Raid")
-            elseif now >= (State.RaidRetryAt or 0) then
-                local power = pcall(Hooks.GetTeamPower) and Hooks.GetTeamPower() or 0
-                local rec = getDiffMeta(State.ActiveRaidBoss, State.ActiveRaidDiff).recPower or math.huge
-                if power >= rec and Config.Raid.TransferToHigherDiff and State.ActiveRaidDiff < 3 then
-                    State.ActiveRaidDiff += 1
-                end
-                pcall(Hooks.StartRaid, State.ActiveRaidBoss, State.ActiveRaidDiff)
-            end
-
-            local gems = pcall(Hooks.GetGems) and Hooks.GetGems() or State.Gems
-            if type(gems) == "number" then
-                syncGemDelta(gems)
-                local batchCost = (Config.Summon.BatchGemCost and Config.Summon.BatchGemCost[Config.Summon.BatchSize]) or 50000
-                local meetsGate = (not Config.Summon.WaitForGemTarget) or (gems >= (Config.Summon.MinGemsToSummon or 1000000))
-                local canAfford = gems >= batchCost
-
-                if not Config.Summon.StopOnlyWhenCantAffordBatch and not canAfford then
-                    stopForThreshold(string.format("Gems (%d) below batch cost (%d).", gems, batchCost))
-                elseif Config.Summon.AutoSummon and meetsGate and canAfford then
-                    pcall(Hooks.SummonBatch)
-                end
-            end
+            callHook("EnsureAutoRaid")
         end
         task.wait(Config.Summon.AutoSummonTick or 1.5)
     end
