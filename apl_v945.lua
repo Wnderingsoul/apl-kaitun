@@ -52,6 +52,8 @@ State.RaidTapCooldownUntil = State.RaidTapCooldownUntil or 0
 State.RaidStarting = false
 State.SummonGemsSpent = State.SummonGemsSpent or 0
 State.LastSummonStatus = State.LastSummonStatus or "Idle"
+State.LastGemsDetected = State.LastGemsDetected or 0
+State.LastGemSource = State.LastGemSource or "none"
 State.SummonLoopRunning = false
 State.SummonLoopGen = (State.SummonLoopGen or 0) + 1
 State.OverlayGen = (State.OverlayGen or 0) + 1
@@ -234,16 +236,76 @@ local function parseNumericSuffix(raw)
     return (tonumber(num) or 0) * mult
 end
 
+local function isHudNoiseText(low)
+    return low:find("wave")
+        or low:find("best")
+        or low:find("boss")
+        or low:find("players")
+        or low:find("pixelmas")
+        or low:find("rewards")
+        or low:find("left")
+        or low:match("%blv%.?%s*%d+")
+end
+
+local function scanGuiGems()
+    local lp = LocalPlayer or Players.LocalPlayer
+    local pg = lp and lp:FindFirstChild("PlayerGui")
+    if not pg then return nil, "no_pg" end
+
+    local bestVal, bestSource = 0, "none"
+    local roots = { pg:FindFirstChild("RollBrawl"), pg }
+
+    for _, root in ipairs(roots) do
+        if root then
+            for _, d in ipairs(root:GetDescendants()) do
+                if d:IsA("TextLabel") and isGuiVisibleChain(d) then
+                    local raw = tostring(d.Text or "")
+                    local low = string.lower(d.Name .. " " .. raw)
+                    if not isHudNoiseText(low) then
+                        local amt = raw:match("([%d%,%.]+%s*[KMBT]?)")
+                        local parsed = parseNumericSuffix(amt)
+                        if parsed and parsed >= 1000 then
+                            local bonus = (low:find("gem") or low:find("diamond") or low:find("crystal")) and 1e9 or 0
+                            local score = parsed + bonus
+                            if score > (bestVal + ((bestSource ~= "none" and bestSource:find("gem")) and 1e9 or 0)) then
+                                bestVal = parsed
+                                bestSource = d.Name
+                            end
+                        end
+                    end
+                end
+            end
+            if bestVal > 0 then
+                break
+            end
+        end
+    end
+
+    if bestVal > 0 then
+        return bestVal, "gui:" .. bestSource
+    end
+    return nil, "none"
+end
+
 local function getCurrentGems()
     local lp = LocalPlayer or Players.LocalPlayer
-    if not lp then return 0 end
+    if not lp then
+        State.LastGemsDetected = 0
+        State.LastGemSource = "no_lp"
+        return 0
+    end
 
     local ls = lp:FindFirstChild("leaderstats")
     if ls then
         for _, name in ipairs({ "Gems", "Gem", "Diamonds", "Crystals" }) do
             local v = ls:FindFirstChild(name)
             if v and (v:IsA("IntValue") or v:IsA("NumberValue")) then
-                return tonumber(v.Value) or 0
+                local val = tonumber(v.Value) or 0
+                if val > 0 then
+                    State.LastGemsDetected = val
+                    State.LastGemSource = "ls:" .. name
+                    return val
+                end
             end
         end
     end
@@ -255,10 +317,23 @@ local function getCurrentGems()
         local lbl = gemsFrame and gemsFrame:FindFirstChildWhichIsA("TextLabel", true)
         if lbl then
             local parsed = parseNumericSuffix(lbl.Text)
-            if parsed then return parsed end
+            if parsed and parsed > 0 then
+                State.LastGemsDetected = parsed
+                State.LastGemSource = "hud:Gems"
+                return parsed
+            end
         end
     end
 
+    local guiVal, guiSrc = scanGuiGems()
+    if guiVal then
+        State.LastGemsDetected = guiVal
+        State.LastGemSource = guiSrc
+        return guiVal
+    end
+
+    State.LastGemsDetected = 0
+    State.LastGemSource = "none"
     return 0
 end
 
@@ -284,9 +359,13 @@ local function getSummonGemSummary()
 end
 
 local function formatKaitunSummonLine()
+    local raidTag = isAlreadyInRaid() and "Raid" or "Lobby"
     return string.format(
-        "Summon: %s (%s)",
+        "%s | %s\nRead:%s (%s) | %s",
+        raidTag,
         tostring(State.LastSummonStatus or "Idle"),
+        formatGemCount(State.LastGemsDetected or 0),
+        tostring(State.LastGemSource or "none"),
         getSummonGemSummary()
     )
 end
@@ -327,16 +406,6 @@ local function recordSummonGemSpend(cost)
     if budget > 0 and State.SummonGemsSpent >= budget then
         setStatusIfChanged("Gem budget spent; pausing rolls")
     end
-end
-
-local function isHudNoiseText(low)
-    return low:find("wave")
-        or low:find("best")
-        or low:find("boss")
-        or low:find("players")
-        or low:find("pixelmas")
-        or low:find("rewards")
-        or low:match("%blv%.?%s*%d+")
 end
 
 local function detectSummonCost(packSize)
@@ -626,8 +695,8 @@ local function mountKaitunOverlay()
 
     local frame = Instance.new("Frame")
     frame.Name = "KaitunOverlay"
-    frame.Size = UDim2.fromOffset(330, 34)
-    frame.Position = UDim2.new(0.5, -165, 0, 54)
+    frame.Size = UDim2.fromOffset(440, 46)
+    frame.Position = UDim2.new(0.5, -220, 0, 54)
     frame.BackgroundColor3 = Color3.fromRGB(18, 20, 28)
     frame.BackgroundTransparency = 0.12
     frame.BorderSizePixel = 0
@@ -647,21 +716,22 @@ local function mountKaitunOverlay()
 
     local label = Instance.new("TextLabel")
     label.Name = "StatusLabel"
-    label.Size = UDim2.new(1, -76, 1, 0)
-    label.Position = UDim2.fromOffset(10, 0)
+    label.Size = UDim2.new(1, -82, 1, -6)
+    label.Position = UDim2.fromOffset(10, 3)
     label.BackgroundTransparency = 1
     label.TextXAlignment = Enum.TextXAlignment.Left
-    label.TextTruncate = Enum.TextTruncate.AtEnd
+    label.TextWrapped = true
+    label.TextTruncate = Enum.TextTruncate.None
     label.Font = Enum.Font.GothamMedium
-    label.TextSize = 11
+    label.TextSize = 10
     label.TextColor3 = Color3.fromRGB(235, 240, 255)
     label.Text = formatKaitunSummonLine()
     label.Parent = frame
 
     local resetBtn = Instance.new("TextButton")
     resetBtn.Name = "ResetSpendButton"
-    resetBtn.Size = UDim2.fromOffset(58, 22)
-    resetBtn.Position = UDim2.new(1, -66, 0.5, -11)
+    resetBtn.Size = UDim2.fromOffset(58, 24)
+    resetBtn.Position = UDim2.new(1, -66, 0.5, -12)
     resetBtn.BackgroundColor3 = Color3.fromRGB(48, 62, 108)
     resetBtn.BorderSizePixel = 0
     resetBtn.Font = Enum.Font.GothamBold
@@ -692,6 +762,7 @@ local function mountKaitunOverlay()
 
     task.spawn(function()
         while State.OverlayGen == gen and gui.Parent do
+            getCurrentGems()
             OverlayApi.Refresh()
             task.wait(1)
         end
