@@ -34,6 +34,8 @@ Config.Raid.TapCooldown = Config.Raid.TapCooldown or 6
 Config.Summon = Config.Summon or {}
 Config.Summon.AutoStart = (Config.Summon.AutoStart ~= false)
 Config.Summon.AutoEnable3DRender = (Config.Summon.AutoEnable3DRender ~= false)
+Config.Summon.AutoCloseBanner = (Config.Summon.AutoCloseBanner ~= false)
+Config.Summon.BannerCloseDelay = Config.Summon.BannerCloseDelay or 0.6
 Config.Summon.MinGemsToSummon = Config.Summon.MinGemsToSummon or 1000000 -- 1M gate
 Config.Summon.GemsToUse = Config.Summon.GemsToUse or 250000               -- 0 = unlimited
 Config.Summon.TrackSessionSpend = (Config.Summon.TrackSessionSpend ~= false)
@@ -77,11 +79,28 @@ local function setStatusIfChanged(nextStatus)
 end
 
 -- -------------------------
--- 3D Render Helper
+-- 3D Render & Camera Helper
 -- -------------------------
 local function set3DRenderingEnabled(enabled)
     return pcall(function()
         RunService:Set3dRenderingEnabled(enabled == true)
+    end)
+end
+
+local function restoreBossCamera()
+    pcall(function()
+        local cam = workspace.CurrentCamera
+        local lp = LocalPlayer or Players.LocalPlayer
+        local char = lp and lp.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if cam then
+            if hum and cam.CameraSubject ~= hum then
+                cam.CameraSubject = hum
+            end
+            if cam.CameraType == Enum.CameraType.Scriptable then
+                cam.CameraType = Enum.CameraType.Custom
+            end
+        end
     end)
 end
 
@@ -174,6 +193,56 @@ local function getRollBrawlGui()
     return pg and pg:FindFirstChild("RollBrawl") or nil
 end
 
+local function closeSummonBanner()
+    if not Config.Summon.AutoCloseBanner then return false end
+
+    local lp = LocalPlayer or Players.LocalPlayer
+    local pg = lp and lp:FindFirstChild("PlayerGui")
+    if not pg then return false end
+
+    local closedAny = false
+    local bannerNames = { "Banner", "Summon", "SummonFrame", "SummonGui", "RollGui", "Gacha", "Pull" }
+
+    -- 1. Try clicking visible close/exit buttons inside open summon/banner containers
+    for _, root in ipairs({ getRollBrawlGui(), pg }) do
+        if root then
+            for _, d in ipairs(root:GetDescendants()) do
+                local btn = (d.Name == "TouchPad" and d.Parent and d.Parent:IsA("GuiButton") and d.Parent) or (d:IsA("GuiButton") and d or nil)
+                if btn and isGuiVisibleChain(btn) then
+                    local lbl = btn:FindFirstChildWhichIsA("TextLabel", true)
+                    local txt = lbl and tostring(lbl.Text) or (btn:IsA("TextButton") and tostring(btn.Text) or "")
+                    local low = string.lower(btn.Name .. " " .. txt)
+                    local ancLow = string.lower(btn:GetFullName())
+                    if (low:find("close") or low:find("exit") or low == "x")
+                        and (ancLow:find("summon") or ancLow:find("banner") or ancLow:find("roll") or ancLow:find("gacha")) then
+                        if triggerButton(btn) then
+                            closedAny = true
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 2. Hide full-screen banner frames/ScreenGuis if still occluding the 3D scene
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("GuiObject") and d.Visible then
+            local low = string.lower(d.Name)
+            for _, key in ipairs(bannerNames) do
+                if low:find(string.lower(key)) and d.AbsoluteSize.X > 260 and d.AbsoluteSize.Y > 180 then
+                    if not low:find("hud") and not low:find("hotbar") then
+                        d.Visible = false
+                        closedAny = true
+                    end
+                end
+            end
+        end
+    end
+
+    restoreBossCamera()
+    return closedAny
+end
+
 local function tryOpenRaidMenu()
     local rb = getRollBrawlGui()
     if not rb then return nil, "RollBrawl missing" end
@@ -253,7 +322,7 @@ local function scanGuiGems()
     if not pg then return nil, "no_pg" end
 
     local bestVal, bestSource = 0, "none"
-    local roots = { pg:FindFirstChild("RollBrawl"), pg }
+    local roots = { getRollBrawlGui(), pg }
 
     for _, root in ipairs(roots) do
         if root then
@@ -464,6 +533,7 @@ local function runSummonCycle(rollOnceFn, opts)
     local packSize = (tonumber(opts.packSize) == 10) and 10 or (tonumber(Config.Summon.DefaultPackSize) or 1)
     local fallbackUnitCost = tonumber(opts.unitCost) or tonumber(Config.Summon.UnitRollCost) or 1000
     local useFallbackOnNoDelta = (opts.useFallbackOnNoDelta == true)
+    local rolledAny = false
 
     while true do
         if isAlreadyInRaid() then
@@ -502,6 +572,7 @@ local function runSummonCycle(rollOnceFn, opts)
             break
         end
 
+        rolledAny = true
         local explicitSpend = (type(rollResult) == "number" and rollResult > 0) and rollResult or estimatedCost
         local spent, _, observedDelta = waitForGemDelta(beforeGems, explicitSpend)
 
@@ -516,6 +587,11 @@ local function runSummonCycle(rollOnceFn, opts)
         end
 
         task.wait(0.25)
+    end
+
+    if rolledAny and Config.Summon.AutoCloseBanner then
+        task.wait(tonumber(Config.Summon.BannerCloseDelay) or 0.6)
+        closeSummonBanner()
     end
 end
 
@@ -620,6 +696,7 @@ Hooks.StartRaid = function(bossId, diff)
     end
 
     State.RaidStarting = false
+    restoreBossCamera()
     refreshOverlay()
     return hit
 end
@@ -782,23 +859,39 @@ end
 -- -------------------------
 -- Auto Summon Runner
 -- -------------------------
-local function findSummonButton()
-    local rb = getRollBrawlGui()
+local function findSummonButton(packSize)
     local lp = LocalPlayer or Players.LocalPlayer
     local pg = lp and lp:FindFirstChild("PlayerGui")
-    local roots = { rb, pg }
+    local roots = { getRollBrawlGui(), pg }
+    local wantTen = (tonumber(packSize) == 10)
 
+    local bestBtn, bestScore = nil, -1
     for _, root in ipairs(roots) do
         if root then
-            for _, name in ipairs({ "Summon", "Roll", "SummonButton", "RollButton" }) do
-                local btn = findButtonByName(root, name, "GuiButton")
-                if btn and isGuiVisibleChain(btn) then
-                    return btn
+            for _, d in ipairs(root:GetDescendants()) do
+                local isBtn = d:IsA("GuiButton") or (d.Name == "TouchPad" and d.Parent and d.Parent:IsA("GuiButton"))
+                local btn = (d.Name == "TouchPad" and d.Parent) or d
+                if isBtn and btn:IsA("GuiButton") and isGuiVisibleChain(btn) then
+                    local lbl = btn:FindFirstChildWhichIsA("TextLabel", true)
+                    local txt = lbl and tostring(lbl.Text) or (btn:IsA("TextButton") and tostring(btn.Text) or "")
+                    local low = string.lower(btn.Name .. " " .. txt)
+
+                    local blocked = low:find("auto") or low:find("skip") or low:find("close") or low:find("index") or low:find("exit")
+                    if not blocked and (low:find("summon") or low:find("roll") or low:find("x10") or low:find("10x") or low:find("x1") or low:find("1x")) then
+                        local score = 10
+                        if wantTen and (low:find("10") or low:find("x10")) then score = score + 25 end
+                        if (not wantTen) and (low:find("1") or low:find("x1")) and not low:find("10") then score = score + 20 end
+                        if low:find("summon") or low:find("roll") then score = score + 10 end
+                        if score > bestScore then
+                            bestScore = score
+                            bestBtn = btn
+                        end
+                    end
                 end
             end
         end
     end
-    return nil
+    return bestBtn
 end
 
 local function startAutoSummonLoop()
@@ -818,7 +911,7 @@ local function startAutoSummonLoop()
                     if type(Hooks) == "table" and type(Hooks.Summon) == "function" then
                         return Hooks.Summon(packSize, expectedCost)
                     end
-                    local btn = findSummonButton()
+                    local btn = findSummonButton(packSize)
                     if btn and triggerButton(btn) then
                         return expectedCost or true
                     end
@@ -848,6 +941,8 @@ Env.APL_v945 = {
     State = State,
     Hooks = Hooks,
     set3DRenderingEnabled = set3DRenderingEnabled,
+    restoreBossCamera = restoreBossCamera,
+    closeSummonBanner = closeSummonBanner,
     isAlreadyInRaid = isAlreadyInRaid,
     getCurrentGems = getCurrentGems,
     canSummonWithGems = canSummonWithGems,
