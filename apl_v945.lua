@@ -3,6 +3,7 @@
 -- =========================================================
 
 local Players = game:GetService("Players")
+local CoreGui = game:GetService("CoreGui")
 local GuiService = game:GetService("GuiService")
 local RunService = game:GetService("RunService")
 local StarterGui = game:GetService("StarterGui")
@@ -12,6 +13,17 @@ local LocalPlayer = LocalPlayer or Players.LocalPlayer
 local Env = (type(getgenv) == "function" and getgenv()) or _G
 
 local APL_URL = "https://raw.githubusercontent.com/Wnderingsoul/apl-kaitun/refs/heads/main/apl_v945.lua"
+
+-- Deduplicate loader toasts/re-runs across a short cooldown window
+Env._APL_V945_LOAD_LOCK = Env._APL_V945_LOAD_LOCK or { lastRun = 0 }
+local nowClock = os.clock()
+if (nowClock - (Env._APL_V945_LOAD_LOCK.lastRun or 0)) < 5 and Env.APL_v945 then
+    if Env.OverlayApi and type(Env.OverlayApi.Refresh) == "function" then
+        pcall(Env.OverlayApi.Refresh)
+    end
+    return
+end
+Env._APL_V945_LOAD_LOCK.lastRun = nowClock
 
 local function notify(msg)
     pcall(function()
@@ -251,20 +263,32 @@ local function runAplCore()
         return tostring(math.floor(n))
     end
 
-    local function resetSummonGemSpend(statusMsg)
-        State.SummonGemsSpent = 0
-        State.LastSummonStatus = statusMsg or "Summon spend reset"
-        if OverlayApi and type(OverlayApi.Refresh) == "function" then
-            pcall(OverlayApi.Refresh)
-        end
-    end
-
     local function getSummonGemSummary()
         local minGems = tonumber(Config.Summon.MinGemsToSummon) or 1000000
         local budget = tonumber(Config.Summon.GemsToUse) or 0
         local spent = tonumber(State.SummonGemsSpent) or 0
         local budgetText = budget > 0 and (formatGemCount(spent) .. "/" .. formatGemCount(budget)) or "Unlimited"
         return string.format("Min:%s | Use:%s", formatGemCount(minGems), budgetText)
+    end
+
+    local function formatKaitunSummonLine()
+        return string.format(
+            "Summon: %s (%s)",
+            tostring(State.LastSummonStatus or "Idle"),
+            getSummonGemSummary()
+        )
+    end
+
+    local function refreshOverlay()
+        if OverlayApi and type(OverlayApi.Refresh) == "function" then
+            pcall(OverlayApi.Refresh)
+        end
+    end
+
+    local function resetSummonGemSpend(statusMsg)
+        State.SummonGemsSpent = 0
+        State.LastSummonStatus = statusMsg or "Summon spend reset"
+        refreshOverlay()
     end
 
     local function canSummonWithGems()
@@ -360,13 +384,13 @@ local function runAplCore()
         while true do
             if isAlreadyInRaid() then
                 State.LastSummonStatus = "Summon paused (in raid)"
-                if OverlayApi and type(OverlayApi.Refresh) == "function" then pcall(OverlayApi.Refresh) end
+                refreshOverlay()
                 break
             end
 
             local allowed, remainingBudget = canSummonWithGems()
             if not allowed then
-                if OverlayApi and type(OverlayApi.Refresh) == "function" then pcall(OverlayApi.Refresh) end
+                refreshOverlay()
                 break
             end
 
@@ -381,12 +405,12 @@ local function runAplCore()
                         estimatedCost = singleCost
                     else
                         State.LastSummonStatus = "Gem budget spent; pausing rolls"
-                        if OverlayApi and type(OverlayApi.Refresh) == "function" then pcall(OverlayApi.Refresh) end
+                        refreshOverlay()
                         break
                     end
                 else
                     State.LastSummonStatus = "Gem budget spent; pausing rolls"
-                    if OverlayApi and type(OverlayApi.Refresh) == "function" then pcall(OverlayApi.Refresh) end
+                    refreshOverlay()
                     break
                 end
             end
@@ -395,7 +419,7 @@ local function runAplCore()
             local ok, rollResult = pcall(rollOnceFn, activePack, estimatedCost)
             if not ok or not rollResult then
                 State.LastSummonStatus = "Summon attempt failed"
-                if OverlayApi and type(OverlayApi.Refresh) == "function" then pcall(OverlayApi.Refresh) end
+                refreshOverlay()
                 break
             end
 
@@ -412,7 +436,7 @@ local function runAplCore()
                 State.LastSummonStatus = string.format("%dx roll (no gem delta)", activePack)
             end
 
-            if OverlayApi and type(OverlayApi.Refresh) == "function" then pcall(OverlayApi.Refresh) end
+            refreshOverlay()
             task.wait(0.25)
         end
     end
@@ -436,7 +460,7 @@ local function runAplCore()
             if type(setMode) == "function" then setMode("RaidActive") end
             State.RaidRetryAt = 0
             State.LastSummonStatus = "In Raid (guard active)"
-            if OverlayApi and type(OverlayApi.Refresh) == "function" then pcall(OverlayApi.Refresh) end
+            refreshOverlay()
             return true
         end
 
@@ -450,14 +474,14 @@ local function runAplCore()
 
         if State.RaidStarting then
             State.LastSummonStatus = "Raid start in progress"
-            if OverlayApi and type(OverlayApi.Refresh) == "function" then pcall(OverlayApi.Refresh) end
+            refreshOverlay()
             return false
         end
 
         if now < (State.RaidTapCooldownUntil or 0) then
             local rem = math.ceil((State.RaidTapCooldownUntil or now) - now)
             State.LastSummonStatus = "Raid cooldown (" .. tostring(rem) .. "s)"
-            if OverlayApi and type(OverlayApi.Refresh) == "function" then pcall(OverlayApi.Refresh) end
+            refreshOverlay()
             return false
         end
 
@@ -522,19 +546,114 @@ local function runAplCore()
         end
 
         State.RaidStarting = false
-        if OverlayApi and type(OverlayApi.Refresh) == "function" then pcall(OverlayApi.Refresh) end
+        refreshOverlay()
         return hit
     end
 
     -- -------------------------
-    -- KaitunOverlay Helpers
+    -- Built-in KaitunOverlay UI
     -- -------------------------
-    local function formatKaitunSummonLine()
-        return string.format(
-            "Summon: %s (%s)",
-            tostring(State.LastSummonStatus or "Idle"),
-            getSummonGemSummary()
-        )
+    local function mountKaitunOverlay()
+        local parent = nil
+        local okCore = pcall(function()
+            local test = Instance.new("Folder")
+            test.Parent = CoreGui
+            test:Destroy()
+            parent = CoreGui
+        end)
+        if not okCore or not parent then
+            local pg = LocalPlayer and (LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5))
+            parent = pg
+        end
+        if not parent then return nil end
+
+        local existing = parent:FindFirstChild("MoonHub_KaitunOverlay")
+        if existing then
+            existing:Destroy()
+        end
+
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "MoonHub_KaitunOverlay"
+        gui.ResetOnSpawn = false
+        gui.IgnoreGuiInset = true
+        gui.DisplayOrder = 999
+        gui.Parent = parent
+
+        -- Compact top-center-left pill tucked clear of bottom fighter cards & right HUD
+        local frame = Instance.new("Frame")
+        frame.Name = "KaitunOverlay"
+        frame.Size = UDim2.fromOffset(330, 34)
+        frame.Position = UDim2.new(0.5, -165, 0, 54)
+        frame.BackgroundColor3 = Color3.fromRGB(18, 20, 28)
+        frame.BackgroundTransparency = 0.12
+        frame.BorderSizePixel = 0
+        frame.Active = true
+        frame.Draggable = true
+        frame.Parent = gui
+
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 8)
+        corner.Parent = frame
+
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = Color3.fromRGB(90, 130, 255)
+        stroke.Thickness = 1
+        stroke.Transparency = 0.35
+        stroke.Parent = frame
+
+        local label = Instance.new("TextLabel")
+        label.Name = "StatusLabel"
+        label.Size = UDim2.new(1, -76, 1, 0)
+        label.Position = UDim2.fromOffset(10, 0)
+        label.BackgroundTransparency = 1
+        label.TextXAlignment = Enum.TextXAlignment.Left
+        label.TextTruncate = Enum.TextTruncate.AtEnd
+        label.Font = Enum.Font.GothamMedium
+        label.TextSize = 11
+        label.TextColor3 = Color3.fromRGB(235, 240, 255)
+        label.Text = formatKaitunSummonLine()
+        label.Parent = frame
+
+        local resetBtn = Instance.new("TextButton")
+        resetBtn.Name = "ResetSpendButton"
+        resetBtn.Size = UDim2.fromOffset(58, 22)
+        resetBtn.Position = UDim2.new(1, -66, 0.5, -11)
+        resetBtn.BackgroundColor3 = Color3.fromRGB(48, 62, 108)
+        resetBtn.BorderSizePixel = 0
+        resetBtn.Font = Enum.Font.GothamBold
+        resetBtn.TextSize = 11
+        resetBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        resetBtn.Text = "Reset"
+        resetBtn.Parent = frame
+
+        local btnCorner = Instance.new("UICorner")
+        btnCorner.CornerRadius = UDim.new(0, 6)
+        btnCorner.Parent = resetBtn
+
+        resetBtn.MouseButton1Click:Connect(function()
+            resetSummonGemSpend("Spend reset (manual)")
+        end)
+
+        OverlayApi = OverlayApi or {}
+        OverlayApi.Gui = gui
+        OverlayApi.Frame = frame
+        OverlayApi.Label = label
+        OverlayApi.ResetButton = resetBtn
+        OverlayApi.Refresh = function()
+            if label and label.Parent then
+                label.Text = formatKaitunSummonLine()
+            end
+        end
+        Env.OverlayApi = OverlayApi
+
+        task.spawn(function()
+            while gui.Parent do
+                OverlayApi.Refresh()
+                task.wait(1)
+            end
+        end)
+
+        return OverlayApi
     end
 
     local function bindKaitunResetButton(resetBtn)
@@ -601,6 +720,10 @@ local function runAplCore()
             end
         end)
     end
+
+    mountKaitunOverlay()
+    canSummonWithGems()
+    refreshOverlay()
 
     Env.APL_v945 = {
         Config = Config,
