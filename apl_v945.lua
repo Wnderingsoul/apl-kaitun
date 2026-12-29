@@ -48,6 +48,7 @@ Config.Summon.DefaultPackSize = Config.Summon.DefaultPackSize or 1
 Config.Summon.DeltaSettleDelay = Config.Summon.DeltaSettleDelay or 0.25
 Config.Summon.DeltaSettleRetries = Config.Summon.DeltaSettleRetries or 3
 Config.Summon.PollInterval = Config.Summon.PollInterval or 3
+Config.Summon.SkipAnimDuration = Config.Summon.SkipAnimDuration or 1.2
 
 State = State or {}
 State.ActiveRaidBoss = State.ActiveRaidBoss or Config.Raid.BossId
@@ -63,9 +64,12 @@ State.LastGemSource = State.LastGemSource or "none"
 State.SummonLoopRunning = false
 State.SummonLoopGen = (State.SummonLoopGen or 0) + 1
 State.OverlayGen = (State.OverlayGen or 0) + 1
+State.OverlayMinimized = (State.OverlayMinimized == true)
 State.SummonMissBackoffUntil = State.SummonMissBackoffUntil or 0
 State.CachedSummonRemote = State.CachedSummonRemote or nil
 State.SummonUsedGuiFallback = false
+State.SkipAnimActive = false
+State.SkipAnimUntil = 0
 
 local PACK_ORDER = { 1, 10, 50 }
 local PACK_COLORS = {
@@ -322,6 +326,32 @@ local function closeSummonBanner()
     return closedAny
 end
 
+-- -------------------------
+-- Skippable Roll Visual
+-- -------------------------
+local function triggerSkipVisual(packSize)
+    State.SkipAnimActive = true
+    State.SkipAnimUntil = os.clock() + (tonumber(Config.Summon.SkipAnimDuration) or 1.2)
+    local api = getOverlayApi()
+    if api and api.SkipButton and not State.OverlayMinimized then
+        api.SkipButton.Visible = true
+    end
+    setStatusIfChanged(string.format("x%d rolling... (Skip)", normalizePackSize(packSize)))
+end
+
+local function skipSummonVisual()
+    State.SkipAnimActive = false
+    State.SkipAnimUntil = 0
+    local api = getOverlayApi()
+    if api and api.SkipButton then
+        api.SkipButton.Visible = false
+    end
+    if State.SummonUsedGuiFallback then
+        pcall(closeSummonBanner)
+    end
+    setStatusIfChanged("Skipped anim")
+end
+
 local function tryOpenRaidMenu()
     local rb = getRollBrawlGui()
     if not rb then return nil, "RollBrawl missing" end
@@ -501,22 +531,24 @@ local function getSummonGemSummary()
     local minGems = tonumber(Config.Summon.MinGemsToSummon) or 0
     local budget = tonumber(Config.Summon.GemsToUse) or 0
     local spent = tonumber(State.SummonGemsSpent) or 0
-    local budgetText = budget > 0 and (formatGemCount(spent) .. "/" .. formatGemCount(budget)) or "Unlimited"
+    local budgetText = budget > 0 and (formatGemCount(spent) .. "/" .. formatGemCount(budget)) or "Inf"
     local packTag = "x" .. tostring(normalizePackSize(Config.Summon.DefaultPackSize))
     if minGems > 0 then
-        return string.format("%s | Min:%s | Use:%s", packTag, formatGemCount(minGems), budgetText)
+        return string.format("%s | Min:%s | %s", packTag, formatGemCount(minGems), budgetText)
     end
-    return string.format("%s | Use:%s", packTag, budgetText)
+    return string.format("%s | %s", packTag, budgetText)
 end
 
 local function formatKaitunSummonLine()
     local raidTag = isAlreadyInRaid() and "Raid" or "Lobby"
+    if State.OverlayMinimized then
+        return string.format("%s | %s", raidTag, formatGemCount(State.LastGemsDetected or 0))
+    end
     return string.format(
-        "%s | %s\nRead:%s (%s) | %s",
+        "%s | %s\nGems:%s | %s",
         raidTag,
         tostring(State.LastSummonStatus or "Idle"),
         formatGemCount(State.LastGemsDetected or 0),
-        tostring(State.LastGemSource or "none"),
         getSummonGemSummary()
     )
 end
@@ -524,7 +556,7 @@ end
 local function resetSummonGemSpend(statusMsg)
     State.SummonGemsSpent = 0
     State.SummonMissBackoffUntil = 0
-    State.LastSummonStatus = statusMsg or "Summon spend reset"
+    State.LastSummonStatus = statusMsg or "Spend reset"
     refreshOverlay()
 end
 
@@ -532,7 +564,7 @@ local function setSummonSpendBudget(gemsToSpend, resetCounter)
     Config.Summon.MinGemsToSummon = 0
     Config.Summon.GemsToUse = math.max(0, tonumber(gemsToSpend) or 0)
     if resetCounter ~= false then
-        resetSummonGemSpend("Budget set to " .. formatGemCount(Config.Summon.GemsToUse))
+        resetSummonGemSpend("Budget " .. formatGemCount(Config.Summon.GemsToUse))
     else
         State.SummonMissBackoffUntil = 0
         refreshOverlay()
@@ -546,19 +578,19 @@ local function canSummonWithGems()
     local spent = tonumber(State.SummonGemsSpent) or 0
 
     if current <= 0 then
-        setStatusIfChanged("Gems 0 (waiting)")
+        setStatusIfChanged("Gems 0 (wait)")
         return false, 0
     end
 
     if minGems > 0 and current < minGems then
-        setStatusIfChanged(string.format("Gems %s / %s (waiting)", formatGemCount(current), formatGemCount(minGems)))
+        setStatusIfChanged(string.format("Gems %s/%s", formatGemCount(current), formatGemCount(minGems)))
         return false, 0
     end
 
     if budget > 0 then
         local remaining = budget - spent
         if remaining <= 0 then
-            setStatusIfChanged(string.format("Spend limit reached (%s)", formatGemCount(budget)))
+            setStatusIfChanged(string.format("Budget done (%s)", formatGemCount(budget)))
             return false, 0
         end
         return true, math.min(current, remaining)
@@ -573,7 +605,7 @@ local function recordSummonGemSpend(cost)
     State.SummonGemsSpent = (tonumber(State.SummonGemsSpent) or 0) + cost
     local budget = tonumber(Config.Summon.GemsToUse) or 0
     if budget > 0 and State.SummonGemsSpent >= budget then
-        setStatusIfChanged("Gem budget spent; pausing rolls")
+        setStatusIfChanged("Budget reached")
     end
 end
 
@@ -697,7 +729,7 @@ local function runSummonCycle(rollOnceFn, opts)
 
     while true do
         if isAlreadyInRaid() then
-            setStatusIfChanged("Summon paused (in raid)")
+            setStatusIfChanged("Paused (in raid)")
             break
         end
 
@@ -723,11 +755,11 @@ local function runSummonCycle(rollOnceFn, opts)
                 if chosen then
                     activePack, estimatedCost = chosen[1], chosen[2]
                 else
-                    setStatusIfChanged("Gem budget spent; pausing rolls")
+                    setStatusIfChanged("Budget reached")
                     break
                 end
             else
-                setStatusIfChanged("Gem budget spent; pausing rolls")
+                setStatusIfChanged("Budget reached")
                 break
             end
         end
@@ -736,23 +768,25 @@ local function runSummonCycle(rollOnceFn, opts)
         local ok, rollResult = pcall(rollOnceFn, activePack, estimatedCost)
         if not ok or not rollResult then
             State.SummonMissBackoffUntil = os.clock() + (tonumber(Config.Summon.MissBackoffSeconds) or 15)
-            setStatusIfChanged("No headless/open summon (backoff)")
+            setStatusIfChanged("No remote/btn (backoff)")
             break
         end
 
         rolledAny = true
         State.SummonMissBackoffUntil = 0
+        triggerSkipVisual(activePack)
+
         local explicitSpend = (type(rollResult) == "number" and rollResult > 0) and rollResult or estimatedCost
         local spent, _, observedDelta = waitForGemDelta(beforeGems, explicitSpend)
 
         if observedDelta then
             recordSummonGemSpend(spent)
-            setStatusIfChanged(string.format("%dx roll (-%s gems)", activePack, formatGemCount(spent)))
+            setStatusIfChanged(string.format("%dx roll (-%s)", activePack, formatGemCount(spent)))
         elseif useFallbackOnNoDelta then
             recordSummonGemSpend(explicitSpend)
-            setStatusIfChanged(string.format("%dx roll (~%s est.)", activePack, formatGemCount(explicitSpend)))
+            setStatusIfChanged(string.format("%dx roll (~%s)", activePack, formatGemCount(explicitSpend)))
         else
-            setStatusIfChanged(string.format("%dx roll (no gem delta)", activePack))
+            setStatusIfChanged(string.format("%dx roll (no delta)", activePack))
         end
 
         task.wait(0.25)
@@ -782,7 +816,7 @@ Hooks.StartRaid = function(bossId, diff)
     if isAlreadyInRaid() then
         if type(setMode) == "function" then setMode("RaidActive") end
         State.RaidRetryAt = 0
-        setStatusIfChanged("In Raid (guard active)")
+        setStatusIfChanged("In Raid")
         return true
     end
 
@@ -794,13 +828,13 @@ Hooks.StartRaid = function(bossId, diff)
     end
 
     if State.RaidStarting then
-        setStatusIfChanged("Raid start in progress")
+        setStatusIfChanged("Raid starting...")
         return false
     end
 
     if now < (State.RaidTapCooldownUntil or 0) then
         local rem = math.ceil((State.RaidTapCooldownUntil or now) - now)
-        setStatusIfChanged("Raid cooldown (" .. tostring(rem) .. "s)")
+        setStatusIfChanged("Raid CD (" .. tostring(rem) .. "s)")
         return false
     end
 
@@ -859,7 +893,7 @@ Hooks.StartRaid = function(bossId, diff)
         State.RaidProbeRetryAt = os.clock() + 15
         State.RaidRetryAt = os.clock() + 5
         if type(setMode) == "function" then setMode("RaidIdle") end
-        setStatusIfChanged("VIM Raid miss (check overlay)")
+        setStatusIfChanged("Raid miss")
     else
         State.RaidRetryAt = 0
     end
@@ -871,7 +905,7 @@ Hooks.StartRaid = function(bossId, diff)
 end
 
 -- -------------------------
--- Built-in KaitunOverlay UI
+-- Compact Minimizable KaitunOverlay UI
 -- -------------------------
 local function makeDraggable(frame)
     local dragging = false
@@ -880,7 +914,7 @@ local function makeDraggable(frame)
     local startPos = nil
 
     frame.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType.Touch then
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
             dragStart = input.Position
             startPos = frame.Position
@@ -893,7 +927,7 @@ local function makeDraggable(frame)
     end)
 
     frame.InputChanged:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType.Touch then
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
             dragInput = input
         end
     end)
@@ -951,17 +985,17 @@ local function mountKaitunOverlay()
 
     local frame = Instance.new("Frame")
     frame.Name = "KaitunOverlay"
-    frame.Size = UDim2.fromOffset(580, 46)
-    frame.Position = UDim2.new(0.5, -290, 0, 54)
+    frame.Size = UDim2.fromOffset(416, 36)
+    frame.Position = UDim2.new(0.5, -208, 0, 50)
     frame.BackgroundColor3 = Color3.fromRGB(18, 20, 28)
-    frame.BackgroundTransparency = 0.12
+    frame.BackgroundTransparency = 0.14
     frame.BorderSizePixel = 0
     frame.Active = true
     frame.Parent = gui
     makeDraggable(frame)
 
     local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 8)
+    corner.CornerRadius = UDim.new(0, 7)
     corner.Parent = frame
 
     local stroke = Instance.new("UIStroke")
@@ -972,34 +1006,34 @@ local function mountKaitunOverlay()
 
     local label = Instance.new("TextLabel")
     label.Name = "StatusLabel"
-    label.Size = UDim2.new(1, -222, 1, -6)
-    label.Position = UDim2.fromOffset(10, 3)
+    label.Size = UDim2.new(1, -214, 1, -4)
+    label.Position = UDim2.fromOffset(8, 2)
     label.BackgroundTransparency = 1
     label.TextXAlignment = Enum.TextXAlignment.Left
     label.TextWrapped = true
     label.TextTruncate = Enum.TextTruncate.None
     label.Font = Enum.Font.GothamMedium
-    label.TextSize = 10
+    label.TextSize = 9
     label.TextColor3 = Color3.fromRGB(235, 240, 255)
     label.Text = formatKaitunSummonLine()
     label.Parent = frame
 
     local budgetBox = Instance.new("TextBox")
     budgetBox.Name = "BudgetBox"
-    budgetBox.Size = UDim2.fromOffset(76, 24)
-    budgetBox.Position = UDim2.new(1, -206, 0.5, -12)
+    budgetBox.Size = UDim2.fromOffset(52, 22)
+    budgetBox.Position = UDim2.new(1, -198, 0.5, -11)
     budgetBox.BackgroundColor3 = Color3.fromRGB(30, 36, 56)
     budgetBox.BorderSizePixel = 0
     budgetBox.ClearTextOnFocus = false
     budgetBox.Font = Enum.Font.GothamMedium
-    budgetBox.TextSize = 10
+    budgetBox.TextSize = 9
     budgetBox.TextColor3 = Color3.fromRGB(255, 255, 255)
-    budgetBox.PlaceholderText = "250K / 0"
+    budgetBox.PlaceholderText = "250K"
     budgetBox.Text = ((tonumber(Config.Summon.GemsToUse) or 0) > 0) and formatGemCount(Config.Summon.GemsToUse) or "0"
     budgetBox.Parent = frame
 
     local boxCorner = Instance.new("UICorner")
-    boxCorner.CornerRadius = UDim.new(0, 6)
+    boxCorner.CornerRadius = UDim.new(0, 5)
     boxCorner.Parent = budgetBox
 
     budgetBox.FocusLost:Connect(function()
@@ -1015,17 +1049,74 @@ local function mountKaitunOverlay()
 
     local packBtn = Instance.new("TextButton")
     packBtn.Name = "PackToggleButton"
-    packBtn.Size = UDim2.fromOffset(52, 24)
-    packBtn.Position = UDim2.new(1, -124, 0.5, -12)
+    packBtn.Size = UDim2.fromOffset(36, 22)
+    packBtn.Position = UDim2.new(1, -142, 0.5, -11)
     packBtn.BorderSizePixel = 0
     packBtn.Font = Enum.Font.GothamBold
-    packBtn.TextSize = 11
+    packBtn.TextSize = 9
     packBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
     packBtn.Parent = frame
 
     local packCorner = Instance.new("UICorner")
-    packCorner.CornerRadius = UDim.new(0, 6)
+    packCorner.CornerRadius = UDim.new(0, 5)
     packCorner.Parent = packBtn
+
+    local skipBtn = Instance.new("TextButton")
+    skipBtn.Name = "SkipAnimButton"
+    skipBtn.Size = UDim2.fromOffset(36, 22)
+    skipBtn.Position = UDim2.new(1, -102, 0.5, -11)
+    skipBtn.BackgroundColor3 = Color3.fromRGB(142, 92, 38)
+    skipBtn.BorderSizePixel = 0
+    skipBtn.Font = Enum.Font.GothamBold
+    skipBtn.TextSize = 9
+    skipBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    skipBtn.Text = "Skip"
+    skipBtn.Visible = false
+    skipBtn.Parent = frame
+
+    local skipCorner = Instance.new("UICorner")
+    skipCorner.CornerRadius = UDim.new(0, 5)
+    skipCorner.Parent = skipBtn
+
+    skipBtn.MouseButton1Click:Connect(function()
+        skipSummonVisual()
+    end)
+
+    local resetBtn = Instance.new("TextButton")
+    resetBtn.Name = "ResetSpendButton"
+    resetBtn.Size = UDim2.fromOffset(36, 22)
+    resetBtn.Position = UDim2.new(1, -62, 0.5, -11)
+    resetBtn.BackgroundColor3 = Color3.fromRGB(48, 62, 108)
+    resetBtn.BorderSizePixel = 0
+    resetBtn.Font = Enum.Font.GothamBold
+    resetBtn.TextSize = 9
+    resetBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    resetBtn.Text = "Rst"
+    resetBtn.Parent = frame
+
+    local btnCorner = Instance.new("UICorner")
+    btnCorner.CornerRadius = UDim.new(0, 5)
+    btnCorner.Parent = resetBtn
+
+    resetBtn.MouseButton1Click:Connect(function()
+        resetSummonGemSpend("Spend reset")
+    end)
+
+    local minBtn = Instance.new("TextButton")
+    minBtn.Name = "MinimizeButton"
+    minBtn.Size = UDim2.fromOffset(20, 22)
+    minBtn.Position = UDim2.new(1, -24, 0.5, -11)
+    minBtn.BackgroundColor3 = Color3.fromRGB(38, 44, 62)
+    minBtn.BorderSizePixel = 0
+    minBtn.Font = Enum.Font.GothamBold
+    minBtn.TextSize = 11
+    minBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    minBtn.Text = "-"
+    minBtn.Parent = frame
+
+    local minCorner = Instance.new("UICorner")
+    minCorner.CornerRadius = UDim.new(0, 5)
+    minCorner.Parent = minBtn
 
     local function updatePackButtonVisual()
         local cur = normalizePackSize(Config.Summon.DefaultPackSize)
@@ -1033,35 +1124,43 @@ local function mountKaitunOverlay()
         packBtn.Text = "x" .. tostring(cur)
         packBtn.BackgroundColor3 = PACK_COLORS[cur] or PACK_COLORS[1]
     end
+
+    local function applyMinimizedState()
+        if State.OverlayMinimized then
+            frame.Size = UDim2.fromOffset(132, 26)
+            label.Size = UDim2.new(1, -30, 1, -2)
+            budgetBox.Visible = false
+            packBtn.Visible = false
+            skipBtn.Visible = false
+            resetBtn.Visible = false
+            minBtn.Text = "+"
+        else
+            frame.Size = UDim2.fromOffset(416, 36)
+            label.Size = UDim2.new(1, -214, 1, -4)
+            budgetBox.Visible = true
+            packBtn.Visible = true
+            skipBtn.Visible = (State.SkipAnimActive and os.clock() < (State.SkipAnimUntil or 0))
+            resetBtn.Visible = true
+            minBtn.Text = "-"
+        end
+        label.Text = formatKaitunSummonLine()
+    end
+
     updatePackButtonVisual()
+    applyMinimizedState()
 
     packBtn.MouseButton1Click:Connect(function()
         local nextSize = getNextPackSize(Config.Summon.DefaultPackSize)
         Config.Summon.DefaultPackSize = nextSize
         State.SummonMissBackoffUntil = 0
-        State.LastSummonStatus = "Pack set to x" .. tostring(nextSize)
+        State.LastSummonStatus = "Pack x" .. tostring(nextSize)
         updatePackButtonVisual()
         refreshOverlay()
     end)
 
-    local resetBtn = Instance.new("TextButton")
-    resetBtn.Name = "ResetSpendButton"
-    resetBtn.Size = UDim2.fromOffset(58, 24)
-    resetBtn.Position = UDim2.new(1, -66, 0.5, -12)
-    resetBtn.BackgroundColor3 = Color3.fromRGB(48, 62, 108)
-    resetBtn.BorderSizePixel = 0
-    resetBtn.Font = Enum.Font.GothamBold
-    resetBtn.TextSize = 11
-    resetBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-    resetBtn.Text = "Reset"
-    resetBtn.Parent = frame
-
-    local btnCorner = Instance.new("UICorner")
-    btnCorner.CornerRadius = UDim.new(0, 6)
-    btnCorner.Parent = resetBtn
-
-    resetBtn.MouseButton1Click:Connect(function()
-        resetSummonGemSpend("Spend reset (manual)")
+    minBtn.MouseButton1Click:Connect(function()
+        State.OverlayMinimized = not State.OverlayMinimized
+        applyMinimizedState()
     end)
 
     OverlayApi = OverlayApi or {}
@@ -1070,9 +1169,15 @@ local function mountKaitunOverlay()
     OverlayApi.Label = label
     OverlayApi.BudgetBox = budgetBox
     OverlayApi.PackToggleButton = packBtn
+    OverlayApi.SkipButton = skipBtn
     OverlayApi.ResetButton = resetBtn
+    OverlayApi.MinimizeButton = minBtn
     OverlayApi.Refresh = function()
         if State.OverlayGen == gen and label and label.Parent then
+            if State.SkipAnimActive and os.clock() >= (State.SkipAnimUntil or 0) then
+                State.SkipAnimActive = false
+                skipBtn.Visible = false
+            end
             updatePackButtonVisual()
             label.Text = formatKaitunSummonLine()
         end
@@ -1093,7 +1198,7 @@ end
 local function bindKaitunResetButton(resetBtn)
     if resetBtn and resetBtn:IsA("GuiButton") then
         resetBtn.MouseButton1Click:Connect(function()
-            resetSummonGemSpend("Spend reset (manual)")
+            resetSummonGemSpend("Spend reset")
         end)
     end
 end
@@ -1155,7 +1260,7 @@ end
 local function canAttemptSummonTick()
     if os.clock() < (State.SummonMissBackoffUntil or 0) then
         local rem = math.ceil((State.SummonMissBackoffUntil or 0) - os.clock())
-        setStatusIfChanged("Summon backoff (" .. tostring(rem) .. "s)")
+        setStatusIfChanged("Backoff (" .. tostring(rem) .. "s)")
         return false
     end
     return true
@@ -1224,6 +1329,7 @@ Env.APL_v945 = {
     restoreBossCamera = restoreBossCamera,
     closeSummonBanner = closeSummonBanner,
     isSummonBannerOpen = isSummonBannerOpen,
+    skipSummonVisual = skipSummonVisual,
     isAlreadyInRaid = isAlreadyInRaid,
     getCurrentGems = getCurrentGems,
     canSummonWithGems = canSummonWithGems,
