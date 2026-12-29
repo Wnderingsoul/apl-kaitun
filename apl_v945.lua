@@ -67,6 +67,30 @@ State.SummonMissBackoffUntil = State.SummonMissBackoffUntil or 0
 State.CachedSummonRemote = State.CachedSummonRemote or nil
 State.SummonUsedGuiFallback = false
 
+local PACK_ORDER = { 1, 10, 50 }
+local PACK_COLORS = {
+    [1]  = Color3.fromRGB(58, 72, 118),  -- slate-blue
+    [10] = Color3.fromRGB(64, 118, 86),  -- green
+    [50] = Color3.fromRGB(148, 82, 52),  -- amber-orange
+}
+
+local function normalizePackSize(v)
+    local n = tonumber(v)
+    if n == 50 then return 50 end
+    if n == 10 then return 10 end
+    return 1
+end
+
+local function getNextPackSize(cur)
+    cur = normalizePackSize(cur)
+    for i, v in ipairs(PACK_ORDER) do
+        if v == cur then
+            return PACK_ORDER[(i % #PACK_ORDER) + 1]
+        end
+    end
+    return PACK_ORDER[1]
+end
+
 local function getOverlayApi()
     return OverlayApi or Env.OverlayApi
 end
@@ -478,10 +502,11 @@ local function getSummonGemSummary()
     local budget = tonumber(Config.Summon.GemsToUse) or 0
     local spent = tonumber(State.SummonGemsSpent) or 0
     local budgetText = budget > 0 and (formatGemCount(spent) .. "/" .. formatGemCount(budget)) or "Unlimited"
+    local packTag = "x" .. tostring(normalizePackSize(Config.Summon.DefaultPackSize))
     if minGems > 0 then
-        return string.format("Min:%s | Use:%s", formatGemCount(minGems), budgetText)
+        return string.format("%s | Min:%s | Use:%s", packTag, formatGemCount(minGems), budgetText)
     end
-    return string.format("Use:%s", budgetText)
+    return string.format("%s | Use:%s", packTag, budgetText)
 end
 
 local function formatKaitunSummonLine()
@@ -509,6 +534,7 @@ local function setSummonSpendBudget(gemsToSpend, resetCounter)
     if resetCounter ~= false then
         resetSummonGemSpend("Budget set to " .. formatGemCount(Config.Summon.GemsToUse))
     else
+        State.SummonMissBackoffUntil = 0
         refreshOverlay()
     end
 end
@@ -552,7 +578,7 @@ local function recordSummonGemSpend(cost)
 end
 
 local function detectSummonCost(packSize)
-    local count = (tonumber(packSize) == 10) and 10 or 1
+    local count = normalizePackSize(packSize)
     local rb = getRollBrawlGui()
 
     if rb then
@@ -560,9 +586,11 @@ local function detectSummonCost(packSize)
         for _, d in ipairs(rb:GetDescendants()) do
             if (d:IsA("TextLabel") or d:IsA("TextButton")) and isGuiVisibleChain(d) then
                 local low = string.lower(d.Name .. " " .. tostring(d.Text))
-                if not isHudNoiseText(low) and (low:find("summon") or low:find("roll") or low:find("cost")) then
+                if not isHudNoiseText(low) and (low:find("summon") or low:find("roll") or low:find("cost") or low:find("x50") or low:find("x10") or low:find("x1")) then
                     local txt = tostring(d.Text)
-                    if count == 10 and (txt:find("10") or low:find("x10") or low:find("10x")) then
+                    if count == 50 and (txt:find("50") or low:find("x50") or low:find("50x")) then
+                        table.insert(candidates, 1, txt)
+                    elseif count == 10 and (txt:find("10") or low:find("x10") or low:find("10x")) then
                         table.insert(candidates, 1, txt)
                     elseif count == 1 and (txt:find("1") or low:find("x1") or low:find("1x")) then
                         table.insert(candidates, 1, txt)
@@ -630,12 +658,12 @@ local function tryHeadlessSummon(packSize, beforeGems)
     local remote = findSummonRemote()
     if not remote then return false end
 
-    local count = (tonumber(packSize) == 10) and 10 or 1
+    local count = normalizePackSize(packSize)
     local payloads = {
         { count },
         { "Standard", count },
         { "Banner", count },
-        { count == 10 and "x10" or "x1" },
+        { "x" .. tostring(count) },
         { Pack = count },
     }
 
@@ -661,7 +689,7 @@ end
 
 local function runSummonCycle(rollOnceFn, opts)
     opts = opts or {}
-    local packSize = (tonumber(opts.packSize) == 10) and 10 or (tonumber(Config.Summon.DefaultPackSize) or 1)
+    local packSize = normalizePackSize(opts.packSize or Config.Summon.DefaultPackSize)
     local fallbackUnitCost = tonumber(opts.unitCost) or tonumber(Config.Summon.UnitRollCost) or 1000
     local useFallbackOnNoDelta = (opts.useFallbackOnNoDelta == true)
     local rolledAny = false
@@ -682,11 +710,18 @@ local function runSummonCycle(rollOnceFn, opts)
         local estimatedCost = tonumber(detectedCost) or (fallbackUnitCost * activePack)
 
         if (tonumber(Config.Summon.GemsToUse) or 0) > 0 and estimatedCost > remainingBudget then
-            if activePack == 10 and opts.allowSingleFallback ~= false then
-                local singleCost = detectSummonCost(1)
-                if singleCost and singleCost <= remainingBudget then
-                    activePack = 1
-                    estimatedCost = singleCost
+            if opts.allowSingleFallback ~= false then
+                local fallbackOrder = (activePack == 50) and { 10, 1 } or ((activePack == 10) and { 1 } or {})
+                local chosen = nil
+                for _, smaller in ipairs(fallbackOrder) do
+                    local c = detectSummonCost(smaller)
+                    if c and c <= remainingBudget then
+                        chosen = { smaller, c }
+                        break
+                    end
+                end
+                if chosen then
+                    activePack, estimatedCost = chosen[1], chosen[2]
                 else
                     setStatusIfChanged("Gem budget spent; pausing rolls")
                     break
@@ -876,6 +911,16 @@ local function makeDraggable(frame)
     end)
 end
 
+local function parseBudgetInput(raw)
+    local s = tostring(raw or ""):gsub("[%s,]", ""):upper()
+    if s == "" then return nil end
+    if s == "INF" or s == "UNLIMITED" then return 0 end
+    local num, suf = s:match("^([%d%.]+)([KMBT]?)$")
+    if not num then return nil end
+    local mult = ({ K = 1e3, M = 1e6, B = 1e9, T = 1e12 })[suf] or 1
+    return math.floor((tonumber(num) or 0) * mult)
+end
+
 local function mountKaitunOverlay()
     local parent = nil
     local okCore = pcall(function()
@@ -906,8 +951,8 @@ local function mountKaitunOverlay()
 
     local frame = Instance.new("Frame")
     frame.Name = "KaitunOverlay"
-    frame.Size = UDim2.fromOffset(440, 46)
-    frame.Position = UDim2.new(0.5, -220, 0, 54)
+    frame.Size = UDim2.fromOffset(580, 46)
+    frame.Position = UDim2.new(0.5, -290, 0, 54)
     frame.BackgroundColor3 = Color3.fromRGB(18, 20, 28)
     frame.BackgroundTransparency = 0.12
     frame.BorderSizePixel = 0
@@ -927,7 +972,7 @@ local function mountKaitunOverlay()
 
     local label = Instance.new("TextLabel")
     label.Name = "StatusLabel"
-    label.Size = UDim2.new(1, -82, 1, -6)
+    label.Size = UDim2.new(1, -222, 1, -6)
     label.Position = UDim2.fromOffset(10, 3)
     label.BackgroundTransparency = 1
     label.TextXAlignment = Enum.TextXAlignment.Left
@@ -938,6 +983,66 @@ local function mountKaitunOverlay()
     label.TextColor3 = Color3.fromRGB(235, 240, 255)
     label.Text = formatKaitunSummonLine()
     label.Parent = frame
+
+    local budgetBox = Instance.new("TextBox")
+    budgetBox.Name = "BudgetBox"
+    budgetBox.Size = UDim2.fromOffset(76, 24)
+    budgetBox.Position = UDim2.new(1, -206, 0.5, -12)
+    budgetBox.BackgroundColor3 = Color3.fromRGB(30, 36, 56)
+    budgetBox.BorderSizePixel = 0
+    budgetBox.ClearTextOnFocus = false
+    budgetBox.Font = Enum.Font.GothamMedium
+    budgetBox.TextSize = 10
+    budgetBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+    budgetBox.PlaceholderText = "250K / 0"
+    budgetBox.Text = ((tonumber(Config.Summon.GemsToUse) or 0) > 0) and formatGemCount(Config.Summon.GemsToUse) or "0"
+    budgetBox.Parent = frame
+
+    local boxCorner = Instance.new("UICorner")
+    boxCorner.CornerRadius = UDim.new(0, 6)
+    boxCorner.Parent = budgetBox
+
+    budgetBox.FocusLost:Connect(function()
+        local parsed = parseBudgetInput(budgetBox.Text)
+        if parsed ~= nil then
+            setSummonSpendBudget(parsed, true)
+            budgetBox.Text = (parsed > 0) and formatGemCount(parsed) or "0"
+        else
+            local cur = tonumber(Config.Summon.GemsToUse) or 0
+            budgetBox.Text = (cur > 0) and formatGemCount(cur) or "0"
+        end
+    end)
+
+    local packBtn = Instance.new("TextButton")
+    packBtn.Name = "PackToggleButton"
+    packBtn.Size = UDim2.fromOffset(52, 24)
+    packBtn.Position = UDim2.new(1, -124, 0.5, -12)
+    packBtn.BorderSizePixel = 0
+    packBtn.Font = Enum.Font.GothamBold
+    packBtn.TextSize = 11
+    packBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    packBtn.Parent = frame
+
+    local packCorner = Instance.new("UICorner")
+    packCorner.CornerRadius = UDim.new(0, 6)
+    packCorner.Parent = packBtn
+
+    local function updatePackButtonVisual()
+        local cur = normalizePackSize(Config.Summon.DefaultPackSize)
+        Config.Summon.DefaultPackSize = cur
+        packBtn.Text = "x" .. tostring(cur)
+        packBtn.BackgroundColor3 = PACK_COLORS[cur] or PACK_COLORS[1]
+    end
+    updatePackButtonVisual()
+
+    packBtn.MouseButton1Click:Connect(function()
+        local nextSize = getNextPackSize(Config.Summon.DefaultPackSize)
+        Config.Summon.DefaultPackSize = nextSize
+        State.SummonMissBackoffUntil = 0
+        State.LastSummonStatus = "Pack set to x" .. tostring(nextSize)
+        updatePackButtonVisual()
+        refreshOverlay()
+    end)
 
     local resetBtn = Instance.new("TextButton")
     resetBtn.Name = "ResetSpendButton"
@@ -963,9 +1068,12 @@ local function mountKaitunOverlay()
     OverlayApi.Gui = gui
     OverlayApi.Frame = frame
     OverlayApi.Label = label
+    OverlayApi.BudgetBox = budgetBox
+    OverlayApi.PackToggleButton = packBtn
     OverlayApi.ResetButton = resetBtn
     OverlayApi.Refresh = function()
         if State.OverlayGen == gen and label and label.Parent then
+            updatePackButtonVisual()
             label.Text = formatKaitunSummonLine()
         end
     end
@@ -997,7 +1105,7 @@ local function findSummonButton(packSize)
     local lp = LocalPlayer or Players.LocalPlayer
     local pg = lp and lp:FindFirstChild("PlayerGui")
     local roots = { getRollBrawlGui(), pg }
-    local wantTen = (tonumber(packSize) == 10)
+    local want = normalizePackSize(packSize)
 
     local bestBtn, bestScore = nil, -1
     for _, root in ipairs(roots) do
@@ -1018,15 +1126,19 @@ local function findSummonButton(packSize)
                     local blocked = low:find("auto summon") or low:find("skip") or low:find("close")
                         or low:find("index") or low:find("exit") or low:find("odds") or low:find("shop")
 
-                    local hasX1 = low:find("x1") or low:find("1x") or low:match("%f[%d]1%.000%f[%D]")
+                    local hasX1  = low:find("x1")  or low:find("1x")  or low:match("%f[%d]1%.000%f[%D]")
                     local hasX10 = low:find("x10") or low:find("10x") or low:match("%f[%d]10%.000%f[%D]")
-                    local hasX50 = low:find("x50") or low:find("50x")
+                    local hasX50 = low:find("x50") or low:find("50x") or low:match("%f[%d]50%.000%f[%D]")
 
                     if not blocked and (hasX1 or hasX10 or hasX50 or low:find("summon") or low:find("roll")) then
                         local score = 10
-                        if wantTen and hasX10 and not low:find("super") then score = score + 35 end
-                        if (not wantTen) and hasX1 and not hasX10 then score = score + 30 end
-                        if hasX50 then score = score + 10 end
+                        if want == 50 and hasX50 then
+                            score = score + 45
+                        elseif want == 10 and hasX10 and not low:find("super") then
+                            score = score + 35
+                        elseif want == 1 and hasX1 and not hasX10 and not hasX50 then
+                            score = score + 30
+                        end
                         if low:find("summon") or low:find("roll") then score = score + 10 end
                         if score > bestScore then
                             bestScore = score
