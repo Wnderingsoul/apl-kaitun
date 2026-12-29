@@ -8,6 +8,7 @@ local GuiService = game:GetService("GuiService")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local VirtualInputManager = game:GetService("VirtualInputManager")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local LocalPlayer = LocalPlayer or Players.LocalPlayer
 local Env = (type(getgenv) == "function" and getgenv()) or _G
@@ -36,8 +37,11 @@ Config.Summon.AutoStart = (Config.Summon.AutoStart ~= false)
 Config.Summon.AutoEnable3DRender = (Config.Summon.AutoEnable3DRender ~= false)
 Config.Summon.AutoCloseBanner = (Config.Summon.AutoCloseBanner ~= false)
 Config.Summon.BannerCloseDelay = Config.Summon.BannerCloseDelay or 0.6
-Config.Summon.MinGemsToSummon = Config.Summon.MinGemsToSummon or 1000000 -- 1M gate
-Config.Summon.GemsToUse = Config.Summon.GemsToUse or 250000               -- 0 = unlimited
+Config.Summon.AllowHeadlessRemote = (Config.Summon.AllowHeadlessRemote ~= false)
+Config.Summon.AllowGuiFallbackWhenOpen = (Config.Summon.AllowGuiFallbackWhenOpen ~= false)
+Config.Summon.MissBackoffSeconds = Config.Summon.MissBackoffSeconds or 15
+Config.Summon.MinGemsToSummon = Config.Summon.MinGemsToSummon or 0 -- 0 = spend-budget mode (no 1M wait)
+Config.Summon.GemsToUse = Config.Summon.GemsToUse or 250000         -- 0 = unlimited
 Config.Summon.TrackSessionSpend = (Config.Summon.TrackSessionSpend ~= false)
 Config.Summon.UnitRollCost = Config.Summon.UnitRollCost or 1000
 Config.Summon.DefaultPackSize = Config.Summon.DefaultPackSize or 1
@@ -59,6 +63,9 @@ State.LastGemSource = State.LastGemSource or "none"
 State.SummonLoopRunning = false
 State.SummonLoopGen = (State.SummonLoopGen or 0) + 1
 State.OverlayGen = (State.OverlayGen or 0) + 1
+State.SummonMissBackoffUntil = State.SummonMissBackoffUntil or 0
+State.CachedSummonRemote = State.CachedSummonRemote or nil
+State.SummonUsedGuiFallback = false
 
 local function getOverlayApi()
     return OverlayApi or Env.OverlayApi
@@ -193,6 +200,29 @@ local function getRollBrawlGui()
     return pg and pg:FindFirstChild("RollBrawl") or nil
 end
 
+local function isSummonBannerOpen()
+    local lp = LocalPlayer or Players.LocalPlayer
+    local pg = lp and lp:FindFirstChild("PlayerGui")
+    if not pg then return false end
+
+    for _, root in ipairs({ getRollBrawlGui(), pg }) do
+        if root then
+            for _, d in ipairs(root:GetDescendants()) do
+                if (d:IsA("Frame") or d:IsA("CanvasGroup")) and isGuiVisibleChain(d) then
+                    local low = string.lower(d.Name)
+                    local sz = d.AbsoluteSize
+                    if sz.X > 320 and sz.Y > 220
+                        and (low:find("summon") or low:find("banner") or low:find("roll") or low:find("gacha"))
+                        and not low:find("hud") and not low:find("hotbar") then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
 local function closeSummonBanner()
     if not Config.Summon.AutoCloseBanner then return false end
 
@@ -200,23 +230,50 @@ local function closeSummonBanner()
     local pg = lp and lp:FindFirstChild("PlayerGui")
     if not pg then return false end
 
-    local closedAny = false
-    local bannerNames = { "Banner", "Summon", "SummonFrame", "SummonGui", "RollGui", "Gacha", "Pull" }
+    local cam = workspace.CurrentCamera
+    local vw = cam and cam.ViewportSize.X or 1280
+    local vh = cam and cam.ViewportSize.Y or 720
 
-    -- 1. Try clicking visible close/exit buttons inside open summon/banner containers
+    local bestBtn, bestScore = nil, -1
+    local bannerContainers = {}
+
     for _, root in ipairs({ getRollBrawlGui(), pg }) do
         if root then
             for _, d in ipairs(root:GetDescendants()) do
-                local btn = (d.Name == "TouchPad" and d.Parent and d.Parent:IsA("GuiButton") and d.Parent) or (d:IsA("GuiButton") and d or nil)
+                if (d:IsA("Frame") or d:IsA("CanvasGroup")) and isGuiVisibleChain(d) then
+                    local lowName = string.lower(d.Name)
+                    local sz = d.AbsoluteSize
+                    if sz.X > 320 and sz.Y > 220
+                        and (lowName:find("summon") or lowName:find("banner") or lowName:find("roll") or lowName:find("gacha"))
+                        and not lowName:find("hud") and not lowName:find("hotbar") then
+                        table.insert(bannerContainers, d)
+                    end
+                end
+
+                local btn = (d.Name == "TouchPad" and d.Parent and d.Parent:IsA("GuiButton") and d.Parent)
+                    or (d:IsA("GuiButton") and d or nil)
+
                 if btn and isGuiVisibleChain(btn) then
                     local lbl = btn:FindFirstChildWhichIsA("TextLabel", true)
                     local txt = lbl and tostring(lbl.Text) or (btn:IsA("TextButton") and tostring(btn.Text) or "")
                     local low = string.lower(btn.Name .. " " .. txt)
                     local ancLow = string.lower(btn:GetFullName())
-                    if (low:find("close") or low:find("exit") or low == "x")
-                        and (ancLow:find("summon") or ancLow:find("banner") or ancLow:find("roll") or ancLow:find("gacha")) then
-                        if triggerButton(btn) then
-                            closedAny = true
+                    local sz = btn.AbsoluteSize
+                    local pos = btn.AbsolutePosition
+
+                    local inBannerTree = ancLow:find("summon") or ancLow:find("banner") or ancLow:find("roll") or ancLow:find("gacha")
+                    local isCornerSquare = (sz.X >= 20 and sz.X <= 110 and sz.Y >= 20 and sz.Y <= 110)
+                    local inTopRight = (pos.Y < vh * 0.25) and (pos.X > vw * 0.58)
+                    local explicitClose = low:find("close") or low:find("exit") or low == "x" or low:find("back")
+
+                    if (explicitClose or (isCornerSquare and inTopRight)) and (inBannerTree or inTopRight) then
+                        local score = 0
+                        if explicitClose then score = score + 40 end
+                        if inBannerTree then score = score + 30 end
+                        if isCornerSquare and inTopRight then score = score + 25 end
+                        if score > bestScore then
+                            bestScore = score
+                            bestBtn = btn
                         end
                     end
                 end
@@ -224,18 +281,16 @@ local function closeSummonBanner()
         end
     end
 
-    -- 2. Hide full-screen banner frames/ScreenGuis if still occluding the 3D scene
-    for _, d in ipairs(pg:GetDescendants()) do
-        if d:IsA("GuiObject") and d.Visible then
-            local low = string.lower(d.Name)
-            for _, key in ipairs(bannerNames) do
-                if low:find(string.lower(key)) and d.AbsoluteSize.X > 260 and d.AbsoluteSize.Y > 180 then
-                    if not low:find("hud") and not low:find("hotbar") then
-                        d.Visible = false
-                        closedAny = true
-                    end
-                end
-            end
+    local closedAny = false
+    if bestBtn and triggerButton(bestBtn) then
+        closedAny = true
+        task.wait(0.2)
+    end
+
+    for _, container in ipairs(bannerContainers) do
+        if container and container.Parent and container.Visible then
+            container.Visible = false
+            closedAny = true
         end
     end
 
@@ -269,7 +324,6 @@ local function tryOpenRaidMenu()
     return fallback, fallback and "Fallback Raid TextButton" or "No raid target found"
 end
 
--- Allow re-queuing when RaidResult is open after a finished run.
 local function isAlreadyInRaid()
     local rb = getRollBrawlGui()
     if not rb then return false end
@@ -420,11 +474,14 @@ local function formatGemCount(n)
 end
 
 local function getSummonGemSummary()
-    local minGems = tonumber(Config.Summon.MinGemsToSummon) or 1000000
+    local minGems = tonumber(Config.Summon.MinGemsToSummon) or 0
     local budget = tonumber(Config.Summon.GemsToUse) or 0
     local spent = tonumber(State.SummonGemsSpent) or 0
     local budgetText = budget > 0 and (formatGemCount(spent) .. "/" .. formatGemCount(budget)) or "Unlimited"
-    return string.format("Min:%s | Use:%s", formatGemCount(minGems), budgetText)
+    if minGems > 0 then
+        return string.format("Min:%s | Use:%s", formatGemCount(minGems), budgetText)
+    end
+    return string.format("Use:%s", budgetText)
 end
 
 local function formatKaitunSummonLine()
@@ -441,30 +498,47 @@ end
 
 local function resetSummonGemSpend(statusMsg)
     State.SummonGemsSpent = 0
+    State.SummonMissBackoffUntil = 0
     State.LastSummonStatus = statusMsg or "Summon spend reset"
     refreshOverlay()
 end
 
+local function setSummonSpendBudget(gemsToSpend, resetCounter)
+    Config.Summon.MinGemsToSummon = 0
+    Config.Summon.GemsToUse = math.max(0, tonumber(gemsToSpend) or 0)
+    if resetCounter ~= false then
+        resetSummonGemSpend("Budget set to " .. formatGemCount(Config.Summon.GemsToUse))
+    else
+        refreshOverlay()
+    end
+end
+
 local function canSummonWithGems()
-    local minGems = tonumber(Config.Summon.MinGemsToSummon) or 1000000
+    local minGems = tonumber(Config.Summon.MinGemsToSummon) or 0
     local budget = tonumber(Config.Summon.GemsToUse) or 0
     local current = getCurrentGems()
+    local spent = tonumber(State.SummonGemsSpent) or 0
 
-    if current < minGems then
+    if current <= 0 then
+        setStatusIfChanged("Gems 0 (waiting)")
+        return false, 0
+    end
+
+    if minGems > 0 and current < minGems then
         setStatusIfChanged(string.format("Gems %s / %s (waiting)", formatGemCount(current), formatGemCount(minGems)))
         return false, 0
     end
 
     if budget > 0 then
-        local remaining = budget - (tonumber(State.SummonGemsSpent) or 0)
+        local remaining = budget - spent
         if remaining <= 0 then
-            setStatusIfChanged(string.format("Summon budget reached (%s)", formatGemCount(budget)))
+            setStatusIfChanged(string.format("Spend limit reached (%s)", formatGemCount(budget)))
             return false, 0
         end
-        return true, remaining
+        return true, math.min(current, remaining)
     end
 
-    return true, math.huge
+    return true, current
 end
 
 local function recordSummonGemSpend(cost)
@@ -528,12 +602,70 @@ local function waitForGemDelta(beforeGems, fallbackCost)
     return fallbackCost, getCurrentGems(), false
 end
 
+-- -------------------------
+-- Headless Summon Probe
+-- -------------------------
+local function findSummonRemote()
+    if State.CachedSummonRemote and State.CachedSummonRemote.Parent then
+        return State.CachedSummonRemote
+    end
+    if not ReplicatedStorage then return nil end
+
+    for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
+        if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
+            local low = string.lower(obj:GetFullName())
+            local isSummon = low:find("summon") or low:find("roll") or low:find("gacha") or low:find("pull")
+            local isBlocked = low:find("auto") or low:find("skip") or low:find("equip") or low:find("trade") or low:find("raid")
+            if isSummon and not isBlocked then
+                State.CachedSummonRemote = obj
+                return obj
+            end
+        end
+    end
+    return nil
+end
+
+local function tryHeadlessSummon(packSize, beforeGems)
+    if not Config.Summon.AllowHeadlessRemote then return false end
+    local remote = findSummonRemote()
+    if not remote then return false end
+
+    local count = (tonumber(packSize) == 10) and 10 or 1
+    local payloads = {
+        { count },
+        { "Standard", count },
+        { "Banner", count },
+        { count == 10 and "x10" or "x1" },
+        { Pack = count },
+    }
+
+    for _, args in ipairs(payloads) do
+        local ok = pcall(function()
+            if remote:IsA("RemoteEvent") then
+                remote:FireServer(unpackFn(args))
+            elseif remote:IsA("RemoteFunction") then
+                remote:InvokeServer(unpackFn(args))
+            end
+        end)
+        if ok then
+            local _, _, observedDelta = waitForGemDelta(beforeGems, 0)
+            if observedDelta then
+                return true
+            end
+        end
+    end
+
+    State.CachedSummonRemote = nil
+    return false
+end
+
 local function runSummonCycle(rollOnceFn, opts)
     opts = opts or {}
     local packSize = (tonumber(opts.packSize) == 10) and 10 or (tonumber(Config.Summon.DefaultPackSize) or 1)
     local fallbackUnitCost = tonumber(opts.unitCost) or tonumber(Config.Summon.UnitRollCost) or 1000
     local useFallbackOnNoDelta = (opts.useFallbackOnNoDelta == true)
     local rolledAny = false
+    State.SummonUsedGuiFallback = false
 
     while true do
         if isAlreadyInRaid() then
@@ -568,11 +700,13 @@ local function runSummonCycle(rollOnceFn, opts)
         local beforeGems = getCurrentGems()
         local ok, rollResult = pcall(rollOnceFn, activePack, estimatedCost)
         if not ok or not rollResult then
-            setStatusIfChanged("Summon attempt failed")
+            State.SummonMissBackoffUntil = os.clock() + (tonumber(Config.Summon.MissBackoffSeconds) or 15)
+            setStatusIfChanged("No headless/open summon (backoff)")
             break
         end
 
         rolledAny = true
+        State.SummonMissBackoffUntil = 0
         local explicitSpend = (type(rollResult) == "number" and rollResult > 0) and rollResult or estimatedCost
         local spent, _, observedDelta = waitForGemDelta(beforeGems, explicitSpend)
 
@@ -589,7 +723,7 @@ local function runSummonCycle(rollOnceFn, opts)
         task.wait(0.25)
     end
 
-    if rolledAny and Config.Summon.AutoCloseBanner then
+    if rolledAny and State.SummonUsedGuiFallback and Config.Summon.AutoCloseBanner then
         task.wait(tonumber(Config.Summon.BannerCloseDelay) or 0.6)
         closeSummonBanner()
     end
@@ -869,18 +1003,30 @@ local function findSummonButton(packSize)
     for _, root in ipairs(roots) do
         if root then
             for _, d in ipairs(root:GetDescendants()) do
-                local isBtn = d:IsA("GuiButton") or (d.Name == "TouchPad" and d.Parent and d.Parent:IsA("GuiButton"))
-                local btn = (d.Name == "TouchPad" and d.Parent) or d
-                if isBtn and btn:IsA("GuiButton") and isGuiVisibleChain(btn) then
-                    local lbl = btn:FindFirstChildWhichIsA("TextLabel", true)
-                    local txt = lbl and tostring(lbl.Text) or (btn:IsA("TextButton") and tostring(btn.Text) or "")
-                    local low = string.lower(btn.Name .. " " .. txt)
+                local btn = (d.Name == "TouchPad" and d.Parent and d.Parent:IsA("GuiButton") and d.Parent)
+                    or (d:IsA("GuiButton") and d or nil)
+                if btn and isGuiVisibleChain(btn) then
+                    local parts = { tostring(btn.Name) }
+                    if btn:IsA("TextButton") then table.insert(parts, tostring(btn.Text)) end
+                    for _, lbl in ipairs(btn:GetDescendants()) do
+                        if lbl:IsA("TextLabel") and lbl.Visible then
+                            table.insert(parts, tostring(lbl.Text))
+                        end
+                    end
+                    local low = string.lower(table.concat(parts, " "))
 
-                    local blocked = low:find("auto") or low:find("skip") or low:find("close") or low:find("index") or low:find("exit")
-                    if not blocked and (low:find("summon") or low:find("roll") or low:find("x10") or low:find("10x") or low:find("x1") or low:find("1x")) then
+                    local blocked = low:find("auto summon") or low:find("skip") or low:find("close")
+                        or low:find("index") or low:find("exit") or low:find("odds") or low:find("shop")
+
+                    local hasX1 = low:find("x1") or low:find("1x") or low:match("%f[%d]1%.000%f[%D]")
+                    local hasX10 = low:find("x10") or low:find("10x") or low:match("%f[%d]10%.000%f[%D]")
+                    local hasX50 = low:find("x50") or low:find("50x")
+
+                    if not blocked and (hasX1 or hasX10 or hasX50 or low:find("summon") or low:find("roll")) then
                         local score = 10
-                        if wantTen and (low:find("10") or low:find("x10")) then score = score + 25 end
-                        if (not wantTen) and (low:find("1") or low:find("x1")) and not low:find("10") then score = score + 20 end
+                        if wantTen and hasX10 and not low:find("super") then score = score + 35 end
+                        if (not wantTen) and hasX1 and not hasX10 then score = score + 30 end
+                        if hasX50 then score = score + 10 end
                         if low:find("summon") or low:find("roll") then score = score + 10 end
                         if score > bestScore then
                             bestScore = score
@@ -892,6 +1038,15 @@ local function findSummonButton(packSize)
         end
     end
     return bestBtn
+end
+
+local function canAttemptSummonTick()
+    if os.clock() < (State.SummonMissBackoffUntil or 0) then
+        local rem = math.ceil((State.SummonMissBackoffUntil or 0) - os.clock())
+        setStatusIfChanged("Summon backoff (" .. tostring(rem) .. "s)")
+        return false
+    end
+    return true
 end
 
 local function startAutoSummonLoop()
@@ -906,24 +1061,37 @@ local function startAutoSummonLoop()
                 set3DRenderingEnabled(true)
             end
 
-            local ok, err = pcall(function()
-                runSummonCycle(function(packSize, expectedCost)
-                    if type(Hooks) == "table" and type(Hooks.Summon) == "function" then
-                        return Hooks.Summon(packSize, expectedCost)
-                    end
-                    local btn = findSummonButton(packSize)
-                    if btn and triggerButton(btn) then
-                        return expectedCost or true
-                    end
-                    return false
-                end, {
-                    packSize = Config.Summon.DefaultPackSize,
-                    allowSingleFallback = true
-                })
-            end)
+            if canAttemptSummonTick() then
+                local ok, err = pcall(function()
+                    runSummonCycle(function(packSize, expectedCost)
+                        if type(Hooks) == "table" and type(Hooks.Summon) == "function" then
+                            return Hooks.Summon(packSize, expectedCost)
+                        end
 
-            if not ok and warn then
-                warn("[APL AutoSummon]", err)
+                        local beforeGems = getCurrentGems()
+                        if tryHeadlessSummon(packSize, beforeGems) then
+                            return expectedCost or true
+                        end
+
+                        -- Never auto-open the banner; only tap if already visible
+                        if Config.Summon.AllowGuiFallbackWhenOpen and isSummonBannerOpen() then
+                            local btn = findSummonButton(packSize) or findSummonButton(1)
+                            if btn and triggerButton(btn) then
+                                State.SummonUsedGuiFallback = true
+                                return expectedCost or true
+                            end
+                        end
+
+                        return false
+                    end, {
+                        packSize = Config.Summon.DefaultPackSize,
+                        allowSingleFallback = true
+                    })
+                end)
+
+                if not ok and warn then
+                    warn("[APL AutoSummon]", err)
+                end
             end
 
             task.wait(tonumber(Config.Summon.PollInterval) or 3)
@@ -943,11 +1111,13 @@ Env.APL_v945 = {
     set3DRenderingEnabled = set3DRenderingEnabled,
     restoreBossCamera = restoreBossCamera,
     closeSummonBanner = closeSummonBanner,
+    isSummonBannerOpen = isSummonBannerOpen,
     isAlreadyInRaid = isAlreadyInRaid,
     getCurrentGems = getCurrentGems,
     canSummonWithGems = canSummonWithGems,
     recordSummonGemSpend = recordSummonGemSpend,
     resetSummonGemSpend = resetSummonGemSpend,
+    setSummonSpendBudget = setSummonSpendBudget,
     detectSummonCost = detectSummonCost,
     runSummonCycle = runSummonCycle,
     formatKaitunSummonLine = formatKaitunSummonLine,
